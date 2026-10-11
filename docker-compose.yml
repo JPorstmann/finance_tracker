@@ -1,0 +1,40 @@
+services:
+  finance:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    restart: unless-stopped
+
+    volumes:
+      # Keep PDFs and SQLite database directly accessible from Windows.
+      - ./data:/app/data
+
+    expose:
+      - "8501"
+
+    networks:
+      - finance_network
+
+
+  caddy:
+    image: caddy:2-alpine
+
+    restart: unless-stopped
+
+    ports:
+      # Expose the application only to this computer.
+      - "127.0.0.1:80:80"
+
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+    depends_on:
+      - finance
+
+    networks:
+      - finance_network
+
+
+networks:
+  finance_network:
