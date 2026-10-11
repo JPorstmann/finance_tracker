@@ -84,7 +84,8 @@ def sync_accounts(path: str | Path = CONFIG_PATH) -> None:
                         account_type,
                         currency,
                         raw_folder,
-                        iban
+                        iban,
+                        extractor
                     )
                     VALUES (
                         :key,
@@ -97,7 +98,8 @@ def sync_accounts(path: str | Path = CONFIG_PATH) -> None:
                         :account_type,
                         :currency,
                         :raw_folder,
-                        :iban
+                        :iban,
+                        :extractor
                     )
                 """),
                 {
@@ -107,6 +109,7 @@ def sync_accounts(path: str | Path = CONFIG_PATH) -> None:
                     "account_type": account["account_type"],
                     "currency": account.get("currency", "EUR"),
                     "raw_folder": account["raw_folder"],
-                    "iban": account["iban"]
-                }
+                    "iban": account.get("iban"),
+                    "extractor": account["extractor"],
+                },
             )

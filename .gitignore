@@ -12,3 +12,6 @@ wheels/
 # data files
 data/
 config/accounts.yaml
+
+# streamlit secrects
+.streamlit/secrets.toml

@@ -36,6 +36,7 @@ def init_db():
                 account_type TEXT NOT NULL,
                 currency TEXT NOT NULL DEFAULT 'EUR',
                 iban TEXT UNIQUE,
+                extractor TEXT NOT NULL,
                 raw_folder TEXT NOT NULL UNIQUE,
                 FOREIGN KEY(institution_id) REFERENCES institutions(id)
             )
