@@ -3,6 +3,7 @@ import streamlit as st
 
 from datetime import date
 
+from finance_tracker.views.cash_accounts import render_cash_account
 from finance_tracker.config import sync_accounts
 from finance_tracker.db import init_db
 from finance_tracker.formatter import format_number
@@ -19,6 +20,8 @@ from finance_tracker.queries import (
     load_transactions,
     load_transfer_flows
 )
+
+CASH_ACCOUNT_TYPES = {"checking", "savings", "credit_card"}
 
 def initialize_app() -> None:
     """
@@ -149,65 +152,19 @@ def main() -> None:
     # Individual account tabs.
     for tab, account in zip(account_tabs, accounts.itertuples()):
         with tab:
-            st.subheader(account.name)
-
-            st.caption(
-                f"{account.institution} · "
-                f"{account.account_type}"
-            )
-
-            transaction_df = load_transactions(account.id,
-                                               end_date=end_date.isoformat())
-
-            balance_df = load_balances(account.id,
-                                       start_date=start_date.isoformat(),
-                                       end_date=end_date.isoformat())
-
-            if transaction_df.empty:
-                st.info("No transactions available.")
-                continue
-
-            if balance_df.empty:
-                st.warning("No balance snapshots available.")
-                continue
-
-            figure = create_bank_plot(
-                transaction_df,
-                balance_df,
-                decimal_comma=decimal_comma,
-            )
-
-            st.plotly_chart(
-                figure,
-                width="stretch",
-            )
-
-            st.subheader("Transactions")
-
-            # Format values only for display.
-            transaction_display = transaction_df.copy()
-
-            transaction_display["amount"] = (
-                transaction_display["amount"].apply(
-                    lambda value: (
-                        f"{format_number(value, decimal_comma)} €"
-                    )
+            if account.account_type in CASH_ACCOUNT_TYPES:
+                render_cash_account(
+                    account=account,
+                    start_date=start_date,
+                    end_date=end_date,
+                    decimal_comma=decimal_comma,
                 )
-            )
+            else:
+                st.info(
+                    f"No dedicated view is available yet for account type "
+                    f"'{account.account_type}'."
+                )
 
-            st.dataframe(
-                transaction_display,
-                hide_index=True,
-                width="stretch",
-                column_config={
-                    "date": st.column_config.DateColumn(
-                        "Date",
-                        format="DD.MM.YYYY",
-                    ),
-                    "description": "Description",
-                    "amount": "Amount",
-                },
-            )
     with transfers_tab:
         st.subheader("Transfer Review")
 

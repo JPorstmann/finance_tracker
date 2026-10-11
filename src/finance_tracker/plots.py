@@ -2,6 +2,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 
+from datetime import date
 from finance_tracker.formatter import format_number
 
 
@@ -262,6 +263,10 @@ def create_account_donut(overview_df: pd.DataFrame,
             account_type,
         ])
 
+    hover_text = [(f"{row.Account}<br>"
+                   f"{row.Date.strftime('%d.%m.%Y')}: " 
+                   f"€ {format_number(row.Value, decimal_comma)}") for row in overview_df.itertuples()]
+
     # The Pie title is positioned relative to the Pie trace itself and therefore stays centered when the figure resizes.
     fig = go.Figure(
         go.Pie(
@@ -271,9 +276,10 @@ def create_account_donut(overview_df: pd.DataFrame,
             domain={"x": x_domain, "y": y_domain},
             marker={"colors": colors, "line": {"color": DONUT_EDGE_COLOR, "width": 1}},
             customdata=custom_data,
+            hovertext=hover_text,
             texttemplate="%{label}<br>%{customdata[0]} €",
             textposition="outside",
-            hovertemplate="%{label}<br>%{customdata[1]}: € %{customdata[0]}<extra></extra>",
+            hovertemplate="%{hovertext}<extra></extra>",
             showlegend=False,
             sort=False,
             title={
@@ -427,5 +433,189 @@ def create_transfer_sankey(flow_df: pd.DataFrame,
         margin={"t": 10, "b": 10, "l": 20, "r": 20},
         font={"size": 12},
     )
+
+    return fig
+
+def create_monthly_cash_flow(
+    transaction_df: pd.DataFrame,
+    start_date: date,
+    end_date: date,
+    account_type: str,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create a compact monthly cash-flow overview.
+
+    Args:
+        transaction_df: Transactions within the selected period.
+        start_date: Inclusive start date of the selected period.
+        end_date: Inclusive end date of the selected period.
+        account_type: Account type used to select appropriate labels.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Monthly Plotly cash-flow figure.
+    """
+    transactions = transaction_df.copy()
+    transactions["date"] = pd.to_datetime(transactions["date"])
+
+    start_timestamp = pd.Timestamp(start_date)
+    end_timestamp = pd.Timestamp(end_date)
+
+    transactions = transactions[
+        (transactions["date"] >= start_timestamp)
+        & (transactions["date"] <= end_timestamp)
+    ].copy()
+
+    transactions["month"] = transactions["date"].dt.to_period("M").dt.to_timestamp()
+
+    positive = transactions.loc[transactions["amount"] > 0].groupby("month")["amount"].sum()
+    negative = -transactions.loc[transactions["amount"] < 0].groupby("month")["amount"].sum()
+
+    months = positive.index.union(negative.index).sort_values()
+
+    positive = positive.reindex(months, fill_value=0.0)
+    negative = negative.reindex(months, fill_value=0.0)
+    net = positive - negative
+
+    if account_type == "credit_card":
+        positive_label = "Payments"
+        negative_label = "Charges"
+    else:
+        positive_label = "Income"
+        negative_label = "Spending"
+
+    maximum_flow = max(positive.max(), negative.max(), 1.0)
+
+    rows = []
+
+    for month in months:
+        rows.extend(
+            [
+                {
+                    "month": month.strftime("%b %Y"),
+                    "flow": positive_label,
+                    "normalized": positive.loc[month] / maximum_flow,
+                    "value": positive.loc[month],
+                    "label": f"{format_number(positive.loc[month], decimal_comma)} €",
+                },
+                {
+                    "month": month.strftime("%b %Y"),
+                    "flow": negative_label,
+                    "normalized": negative.loc[month] / maximum_flow,
+                    "value": negative.loc[month],
+                    "label": f"{format_number(negative.loc[month], decimal_comma)} €",
+                },
+            ]
+        )
+
+    plot_df = pd.DataFrame(rows)
+
+    fig = px.bar(
+        plot_df,
+        x="normalized",
+        y="flow",
+        facet_col="month",
+        facet_col_wrap=4,
+        orientation="h",
+        color="flow",
+        text="label",
+        color_discrete_map={
+            positive_label: POSITIVE_COLOR,
+            negative_label: NEGATIVE_COLOR,
+        },
+        custom_data=["value"],
+    )
+
+    fig.update_traces(
+        textposition="inside",
+        insidetextanchor="middle",
+        textfont={
+            "color": "white",
+            "size": 11,
+        },
+        hovertemplate="%{y}: %{customdata[0]:,.2f} €<extra></extra>",
+        marker_line_color=EDGE_COLOR,
+        marker_line_width=0.5,
+    )
+
+    # Remove Plotly's "month=" prefix from facet titles.
+    fig.for_each_annotation(
+        lambda annotation: annotation.update(
+            text=annotation.text.split("=")[-1]
+        )
+    )
+
+    # Keep every monthly panel on the same normalized scale.
+    fig.update_xaxes(
+        range=[0, 1],
+        showticklabels=False,
+        title=None,
+        showgrid=False,
+        zeroline=False,
+    )
+
+    fig.update_yaxes(
+        title=None,
+        categoryorder="array",
+        categoryarray=[negative_label, positive_label],
+    )
+
+    month_count = len(months)
+    columns_per_row = min(4, month_count)
+    row_count = max(1, (month_count + 3) // 4)
+
+    fig.update_layout(
+        height=190 + row_count * 120,
+        showlegend=False,
+        bargap=0.35,
+        margin={
+            "t": 35,
+            "b": 45,
+            "l": 20,
+            "r": 20,
+        },
+        uniformtext_minsize=9,
+        uniformtext_mode="hide",
+    )
+
+    # Add the monthly net result underneath each panel.
+    annotations = list(fig.layout.annotations)
+
+    for index, month in enumerate(months):
+        column = index % 4
+        row = index // 4
+
+        x_position = (column + 0.5) / columns_per_row
+        y_position = 0.02 + row * (1 / row_count)
+
+        net_value = net.loc[month]
+
+        if net_value > 0:
+            net_color = POSITIVE_COLOR
+            sign = "+"
+        elif net_value < 0:
+            net_color = NEGATIVE_COLOR
+            sign = ""
+        else:
+            net_color = MUTED_TEXT_COLOR
+            sign = ""
+
+        annotations.append(
+            {
+                "x": x_position,
+                "y": y_position,
+                "xref": "paper",
+                "yref": "paper",
+                "text": f"<b>{sign}{format_number(net_value, decimal_comma)} €</b>",
+                "showarrow": False,
+                "font": {
+                    "size": 11,
+                    "color": net_color,
+                },
+            }
+        )
+
+    fig.update_layout(annotations=annotations)
 
     return fig
