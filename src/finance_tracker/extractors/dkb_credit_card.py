@@ -4,6 +4,7 @@ from pathlib import Path
 import pandas as pd
 import pdfplumber
 
+from finance_tracker.extractors.common import add_transaction_metadata
 
 def extract_data(path: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
@@ -95,5 +96,7 @@ def extract_data(path: str | Path) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     transaction_df = df[~balance_mask].copy()
     balance_df = df[balance_mask].copy()
+
+    transaction_df = add_transaction_metadata(transaction_df)
 
     return transaction_df, balance_df

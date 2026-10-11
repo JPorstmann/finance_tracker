@@ -33,6 +33,18 @@ def _get_asset_colors(count: int) -> list[str]:
     positions = [0.5] if count == 1 else [0.01 + index * (0.98 / (count - 1)) for index in range(count)]
     return px.colors.sample_colorscale(px.colors.sequential.Tealgrn, positions)
 
+def get_account_colors(accounts: list[str]) -> dict[str, str]:
+    """
+    Assign stable colors to account names.
+
+    Args:
+        accounts: Account names in the desired color order.
+
+    Returns:
+        Mapping from account name to color.
+    """
+    colors = _get_asset_colors(len(accounts))
+    return dict(zip(accounts, colors))
 
 def _get_donut_layout(account_count: int) -> tuple[list[float], list[float], int]:
     """
@@ -60,18 +72,22 @@ def _get_donut_layout(account_count: int) -> tuple[list[float], list[float], int
 def create_bank_plot(
     transaction_df: pd.DataFrame,
     balance_df: pd.DataFrame,
+    start_date: pd.Timestamp | None = None,
+    end_date: pd.Timestamp | None = None,
     decimal_comma: bool = True,
 ) -> go.Figure:
     """
-    Create a combined transaction and account balance plot.
+    Create a combined transaction and account balance plot for a selected period.
 
     Args:
         transaction_df: Account transactions with date and amount columns.
-        balance_df: Account balance snapshots with date and value columns.
+        balance_df: Account balance snapshots including the latest snapshot at or before the selected start date.
+        start_date: Optional inclusive start date of the visible period.
+        end_date: Optional inclusive end date of the visible period.
         decimal_comma: Use European number formatting if True.
 
     Returns:
-        Plotly figure containing transaction bars and the balance line.
+        Plotly figure containing transaction bars and the running balance line.
 
     Raises:
         ValueError: If no balance snapshot is available.
@@ -88,27 +104,54 @@ def create_bank_plot(
     transactions = transactions.sort_values("date")
     balances = balances.sort_values("date")
 
-    # Use the first known balance as the starting point.
-    start_date = balances.iloc[0]["date"]
-    start_balance = balances.iloc[0]["value"]
-    transactions = transactions[transactions["date"] > start_date]
+    visible_start = pd.Timestamp(start_date) if start_date is not None else None
+    visible_end = pd.Timestamp(end_date) if end_date is not None else None
 
-    # Calculate the running account balance.
-    daily_sum = transactions.groupby("date")["amount"].sum()
-    running_balance = start_balance + daily_sum.cumsum()
+    # The first retained snapshot establishes the balance calculation starting point.
+    calculation_start_date = balances.iloc[0]["date"]
+    calculation_start_balance = balances.iloc[0]["value"]
 
-    balance_line = pd.concat([
-        pd.Series([start_balance], index=[start_date]),
-        running_balance,
-    ]).sort_index()
+    calculation_transactions = transactions[transactions["date"] > calculation_start_date]
 
-    # Calculate daily income and expenses for the hover trace.
+    daily_sum = calculation_transactions.groupby("date")["amount"].sum()
+    running_balance = calculation_start_balance + daily_sum.cumsum()
+
+    balance_line = pd.concat(
+        [
+            pd.Series([calculation_start_balance], index=[calculation_start_date]),
+            running_balance,
+        ]
+    ).sort_index()
+
+    # Restrict the visible plot while preserving the correct opening balance.
+    if visible_start is not None:
+        balance_before_start = balance_line[balance_line.index <= visible_start]
+
+        if not balance_before_start.empty:
+            opening_balance = balance_before_start.iloc[-1]
+            balance_line = balance_line[balance_line.index >= visible_start]
+
+            if visible_start not in balance_line.index:
+                balance_line = pd.concat(
+                    [
+                        pd.Series([opening_balance], index=[visible_start]),
+                        balance_line,
+                    ]
+                ).sort_index()
+
+        transactions = transactions[transactions["date"] >= visible_start]
+
+    if visible_end is not None:
+        transactions = transactions[transactions["date"] <= visible_end]
+        balance_line = balance_line[balance_line.index <= visible_end]
+
+    # Calculate daily visible income and expenses for unified hover information.
     daily_income = transactions[transactions["amount"] > 0].groupby("date")["amount"].sum()
     daily_expenses = transactions[transactions["amount"] < 0].groupby("date")["amount"].sum()
 
     fig = go.Figure()
 
-    # Draw every transaction as an individual block.
+    # Draw every visible transaction as an individual block.
     for transaction in transactions.itertuples():
         fig.add_bar(
             x=[transaction.date],
@@ -121,7 +164,7 @@ def create_bank_plot(
             showlegend=False,
         )
 
-    # Add daily income to the unified hover only.
+    # Invisible traces provide aggregate daily income/expense values in the unified hover.
     if not daily_income.empty:
         fig.add_scatter(
             x=daily_income.index,
@@ -133,7 +176,6 @@ def create_bank_plot(
             showlegend=False,
         )
 
-    # Add daily expenses to the unified hover only.
     if not daily_expenses.empty:
         fig.add_scatter(
             x=daily_expenses.index,
@@ -145,7 +187,6 @@ def create_bank_plot(
             showlegend=False,
         )
 
-    # Plot the running account balance.
     fig.add_scatter(
         x=balance_line.index,
         y=balance_line.values,
@@ -165,15 +206,17 @@ def create_bank_plot(
         legend_title_text="",
     )
 
-    fig.update_xaxes(tickformat="%d.%m.%Y", hoverformat="%d.%m.%Y")
+    fig.update_xaxes(
+        tickformat="%d.%m.%Y",
+        hoverformat="%d.%m.%Y",
+        range=[visible_start, visible_end] if visible_start is not None and visible_end is not None else None,
+    )
 
     return fig
 
-
-def create_account_donut(
-    overview_df: pd.DataFrame,
-    decimal_comma: bool = True,
-) -> go.Figure:
+def create_account_donut(overview_df: pd.DataFrame,
+                         account_colors: dict[str, str],
+                         decimal_comma: bool = True) -> go.Figure:
     """
     Create an assets and liabilities donut overview.
 
@@ -181,6 +224,7 @@ def create_account_donut(
 
     Args:
         overview_df: Account overview containing Account, Value, and Date.
+        account_colors: Dictionary mapping account names to color.
         decimal_comma: Use European number formatting if True.
 
     Returns:
@@ -205,7 +249,7 @@ def create_account_donut(
 
     for row in overview_df.itertuples():
         if row.Value >= 0:
-            colors.append(asset_colors[asset_index])
+            colors.append(account_colors[row.Account])
             asset_index += 1
             account_type = "ASSET"
         else:
@@ -306,6 +350,82 @@ def create_account_donut(
     fig.update_layout(
         height=figure_height,
         margin={"t": 25, "b": 25, "l": 30, "r": 30},
+    )
+
+    return fig
+
+
+def create_transfer_sankey(flow_df: pd.DataFrame,
+                           account_colors: dict[str, str],
+                           decimal_comma: bool = True) -> go.Figure:
+    """
+    Create a Sankey diagram of confirmed transfers between accounts.
+
+    Args:
+        flow_df: Aggregated transfer flows.
+        account_colors: Dictionary mapping account names to color.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Plotly Sankey figure.
+
+    Raises:
+        ValueError: If no transfer flows are available.
+    """
+    if flow_df.empty:
+        raise ValueError("At least one transfer flow is required.")
+
+    accounts = list(
+        dict.fromkeys(flow_df["source_account"].tolist() + flow_df["destination_account"].tolist())
+    )
+    account_indices = {account: index for index, account in enumerate(accounts)}
+
+    source_indices = flow_df["source_account"].map(account_indices).tolist()
+    destination_indices = flow_df["destination_account"].map(account_indices).tolist()
+    values = flow_df["total_amount"].tolist()
+
+    node_colors = _get_asset_colors(len(accounts))
+    link_colors = ["rgba(64, 170, 160, 0.28)"] * len(flow_df)
+
+    hover_data = [
+        [format_number(row.total_amount, decimal_comma), int(row.transfer_count)]
+        for row in flow_df.itertuples()
+    ]
+
+    fig = go.Figure(
+        go.Sankey(
+            arrangement="snap",
+            node={
+                "label": accounts,
+                "color": [account_colors[account] for account in accounts],# node_colors,
+                "pad": 18,
+                "thickness": 14,
+                "line": {
+                    "color": "rgba(255, 255, 255, 0.12)",
+                    "width": 0.8,
+                },
+                "hovertemplate": "%{label}<extra></extra>",
+            },
+            link={
+                "source": source_indices,
+                "target": destination_indices,
+                "value": values,
+                "color": link_colors,
+                "customdata": hover_data,
+                "hovertemplate": (
+                    "%{source.label} → %{target.label}<br>"
+                    "%{customdata[0]} €<br>"
+                    "%{customdata[1]} transfers"
+                    "<extra></extra>"
+                ),
+            },
+        )
+    )
+
+    fig.update_layout(
+        height=300,
+        margin={"t": 10, "b": 10, "l": 20, "r": 20},
+        font={"size": 12},
     )
 
     return fig

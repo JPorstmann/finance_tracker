@@ -1,4 +1,4 @@
-import hashlib
+from hashlib import sha256
 from pathlib import Path
 from typing import Callable
 
@@ -6,10 +6,10 @@ import pandas as pd
 from sqlalchemy import text
 
 from finance_tracker.db import engine
-from finance_tracker.extractors import dkb, sparkasse, dkb_credit_card
+from finance_tracker.extractors import dkb, dkb_credit_card, sparkasse
+
 
 Extractor = Callable[[str | Path], tuple[pd.DataFrame, pd.DataFrame]]
-
 
 EXTRACTORS: dict[str, Extractor] = {
     "sparkasse": sparkasse.extract_data,
@@ -23,85 +23,96 @@ def file_hash(path: str | Path) -> str:
     Calculate the SHA-256 hash of a file.
 
     Args:
-        path: Path to the file.
+        path: Path to the source file.
 
     Returns:
         SHA-256 hash as a hexadecimal string.
     """
-    path = Path(path)
-
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return sha256(Path(path).read_bytes()).hexdigest()
 
 
-def import_file(
-    path: str | Path,
-    account_id: int,
-    extractor_name: str,
-) -> bool:
+def _normalize_extractor_output(
+    transaction_df: pd.DataFrame,
+    balance_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Import a financial statement into the database.
+    Rename extractor columns to the internal database format.
 
     Args:
-        path: Path to the financial statement.
-        account_id: Database ID of the associated account.
-        extractor_name: Name of the extractor used for the account.
+        transaction_df: Extracted transaction data.
+        balance_df: Extracted balance data.
 
     Returns:
-        True if the file was imported, False if it already exists.
+        Normalized transaction and balance DataFrames.
+    """
+    transaction_df = transaction_df.rename(
+        columns={
+            "Datum": "date",
+            "Erläuterung": "description",
+            "Betrag EUR": "amount",
+        }
+    )
+
+    balance_df = balance_df.rename(
+        columns={
+            "Datum": "date",
+            "Erläuterung": "description",
+            "Betrag EUR": "value",
+        }
+    )
+
+    return transaction_df, balance_df
+
+
+def import_file(path: str | Path, account_id: int, extractor_name: str) -> bool:
+    """
+    Import transactions and balance snapshots from one statement.
+
+    Args:
+        path: Path to the statement PDF.
+        account_id: Database ID of the account.
+        extractor_name: Name of the extractor used for the statement.
+
+    Returns:
+        True if the file was imported, False if it was already known.
 
     Raises:
-        ValueError: If the configured extractor is unknown.
+        ValueError: If the configured extractor does not exist.
     """
     path = Path(path)
-    sha256 = file_hash(path)
 
     if extractor_name not in EXTRACTORS:
         raise ValueError(f"Unknown extractor: {extractor_name}")
 
-    extractor = EXTRACTORS[extractor_name]
+    source_hash = file_hash(path)
 
     with engine.begin() as connection:
-
-        # Skip files that have already been imported.
         existing_file = connection.execute(
-            text("""
-                SELECT 1
-                FROM source_files
-                WHERE sha256 = :sha256
-            """),
-            {"sha256": sha256},
-        ).first()
+            text("SELECT id FROM source_files WHERE sha256 = :sha256"),
+            {"sha256": source_hash},
+        ).scalar_one_or_none()
 
-        if existing_file:
+        if existing_file is not None:
             return False
 
-        # Register the source file.
+        transaction_df, balance_df = EXTRACTORS[extractor_name](path)
+        transaction_df, balance_df = _normalize_extractor_output(transaction_df, balance_df)
+
         result = connection.execute(
             text("""
-                INSERT INTO source_files (
-                    account_id,
-                    filename,
-                    sha256
-                )
-                VALUES (
-                    :account_id,
-                    :filename,
-                    :sha256
-                )
+                INSERT INTO source_files (account_id, filename, sha256)
+                VALUES (:account_id, :filename, :sha256)
             """),
             {
                 "account_id": account_id,
                 "filename": path.name,
-                "sha256": sha256,
+                "sha256": source_hash,
             },
         )
 
         source_file_id = result.lastrowid
 
-        transaction_df, balance_df = extractor(path)
-
-        # Store regular transactions.
-        for date, row in transaction_df.set_index("Datum").iterrows():
+        for row in transaction_df.itertuples(index=False):
             connection.execute(
                 text("""
                     INSERT INTO transactions (
@@ -109,27 +120,35 @@ def import_file(
                         source_file_id,
                         date,
                         description,
-                        amount
+                        amount,
+                        counterparty_iban,
+                        counterparty_card_number,
+                        counterparty_reference
                     )
                     VALUES (
                         :account_id,
                         :source_file_id,
                         :date,
                         :description,
-                        :amount
+                        :amount,
+                        :counterparty_iban,
+                        :counterparty_card_number,
+                        :counterparty_reference
                     )
                 """),
                 {
                     "account_id": account_id,
                     "source_file_id": source_file_id,
-                    "date": date.date(),
-                    "description": row["Erläuterung"],
-                    "amount": row["Betrag EUR"],
+                    "date": row.date.date(),
+                    "description": row.description,
+                    "amount": row.amount,
+                    "counterparty_iban": row.counterparty_iban,
+                    "counterparty_card_number": row.counterparty_card_number,
+                    "counterparty_reference": row.counterparty_reference,
                 },
             )
 
-        # Store account balance snapshots.
-        for date, row in balance_df.set_index("Datum").iterrows():
+        for row in balance_df.itertuples(index=False):
             connection.execute(
                 text("""
                     INSERT INTO account_snapshots (
@@ -148,8 +167,8 @@ def import_file(
                 {
                     "account_id": account_id,
                     "source_file_id": source_file_id,
-                    "date": date.date(),
-                    "value": row["Betrag EUR"],
+                    "date": row.date.date(),
+                    "value": row.value,
                 },
             )
 
@@ -158,37 +177,35 @@ def import_file(
 
 def scan_new_files() -> int:
     """
-    Scan configured account folders and import new PDF files.
+    Scan all configured account folders and import new PDF statements.
 
     Returns:
         Number of newly imported files.
     """
+    imported_files = 0
+
     with engine.connect() as connection:
         accounts = connection.execute(
             text("""
-                SELECT
-                    id,
-                    raw_folder,
-                    extractor
+                SELECT id, raw_folder, extractor
                 FROM accounts
             """)
         ).mappings().all()
 
-    imported_files = 0
-
     for account in accounts:
         raw_folder = Path(account["raw_folder"])
 
-        # Skip missing account folders.
         if not raw_folder.exists():
             continue
 
-        for path in raw_folder.glob("*.pdf"):
-            if import_file(
-                path,
-                account["id"],
-                account["extractor"],
-            ):
+        for path in sorted(raw_folder.glob("*.pdf")):
+            imported = import_file(
+                path=path,
+                account_id=account["id"],
+                extractor_name=account["extractor"],
+            )
+
+            if imported:
                 imported_files += 1
 
     return imported_files

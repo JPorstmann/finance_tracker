@@ -1,6 +1,7 @@
 from base64 import b64encode
 from pathlib import Path
 from collections.abc import Callable
+from datetime import date
 
 import streamlit as st
 
@@ -58,36 +59,35 @@ def apply_app_style() -> None:
 
         .st-key-decimal_eu button {{
             background-image: url("{eu_flag}");
-            background-size: 140%;
+            background-size: 145%;
         }}
 
         .st-key-decimal_uk button {{
             background-image: url("{uk_flag}");
-            background-size: 140%;
+            background-size: 145%;
         }}
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-
-def render_compact_controls(
-    scan_function: Callable[[], int],
-) -> bool:
+def render_compact_controls(scan_function: Callable[[], int]) -> tuple[bool, date, date]:
     """
-    Render decimal selection and data import controls.
+    Render number-format, date-range, and data-import controls.
 
     Args:
         scan_function: Function used to scan and import new files.
 
     Returns:
         True if European decimal formatting is selected.
+        start_date: selected start date
+        end_date: selected end date
     """
     if "decimal_comma" not in st.session_state:
         st.session_state.decimal_comma = True
 
-    decimal_col, extract_col, _ = st.columns(
-        [1.2, 1.5, 7],
+    decimal_col, start_col, end_col, extract_col, _ = st.columns(
+        [1.2, 1.4, 1.4, 1.5, 5.5],
         vertical_alignment="bottom",
     )
 
@@ -122,6 +122,22 @@ def render_compact_controls(
                 args=(False,),
             )
 
+    with start_col:
+        start_date = st.date_input(
+            "From",
+            value=st.session_state.transfer_start_date,
+            key="transfer_start_date",
+            format="DD.MM.YYYY",
+        )
+
+    with end_col:
+        end_date = st.date_input(
+            "To",
+            value=st.session_state.transfer_end_date,
+            key="transfer_end_date",
+            format="DD.MM.YYYY",
+        )
+
     with extract_col:
         st.caption("\u00a0")
 
@@ -144,4 +160,4 @@ def render_compact_controls(
                     duration="infinite",
                 )
 
-    return st.session_state.decimal_comma
+    return st.session_state.decimal_comma, start_date, end_date
