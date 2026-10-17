@@ -9,12 +9,15 @@ authors = [
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic>=1.20.0",
+    "httpx>=0.28.1",
     "pandas>=3.0.6",
     "pdfplumber>=0.11.10",
     "plotly>=7.1.0",
+    "python-dotenv>=1.2.4",
     "pyyaml>=6.0.3",
     "sqlalchemy>=2.1.4",
     "streamlit>=1.65.0",
+    "yfinance>=1.7.0",
 ]
 
 [project.scripts]

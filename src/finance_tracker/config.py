@@ -5,12 +5,9 @@ import yaml
 from sqlalchemy import text
 
 from finance_tracker.db import engine
+from finance_tracker.paths import ACCOUNTS_CONFIG
 
-
-CONFIG_PATH = Path("config/accounts.yaml")
-
-
-def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
+def load_accounts_config(path: str | Path = ACCOUNTS_CONFIG) -> dict[str, Any]:
     """
     Load and validate the finance tracker account configuration.
 
@@ -37,7 +34,7 @@ def load_config(path: str | Path = CONFIG_PATH) -> dict[str, Any]:
     return config
 
 
-def sync_accounts(path: str | Path = CONFIG_PATH) -> None:
+def sync_accounts(path: str | Path = ACCOUNTS_CONFIG) -> None:
     """
     Synchronize configured institutions and accounts with the database.
 
@@ -47,7 +44,7 @@ def sync_accounts(path: str | Path = CONFIG_PATH) -> None:
     Args:
         path: Path to the YAML configuration file.
     """
-    config = load_config(path)
+    config = load_accounts_config(path)
 
     with engine.begin() as connection:
 
