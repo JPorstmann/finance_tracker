@@ -1,9 +1,11 @@
 from base64 import b64encode
-from pathlib import Path
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 
 import streamlit as st
+
+from finance_tracker.queries import load_data_date_range
 
 
 ASSET_DIR = Path(__file__).parent.parent.parent / "assets"
@@ -22,6 +24,7 @@ def _image_data_uri(path: Path) -> str:
     encoded = b64encode(path.read_bytes()).decode()
     return f"data:image/png;base64,{encoded}"
 
+
 def _set_decimal_format(decimal_comma: bool) -> None:
     """
     Set the selected decimal format.
@@ -31,21 +34,92 @@ def _set_decimal_format(decimal_comma: bool) -> None:
     """
     st.session_state.decimal_comma = decimal_comma
 
+
+def _set_full_date_range() -> None:
+    """Reset the dashboard period to the complete available data range."""
+    start_date, end_date = load_data_date_range()
+
+    if start_date is None or end_date is None:
+        return
+
+    st.session_state.dashboard_date_range = (
+        start_date,
+        end_date,
+    )
+
+    st.session_state.transfer_start_date = start_date
+    st.session_state.transfer_end_date = end_date
+
+
 def apply_app_style() -> None:
-    """
-    Apply custom CSS styling to the application.
-    """
+    """Apply custom application styling."""
     eu_flag = _image_data_uri(ASSET_DIR / "europe-flag-icon.png")
     uk_flag = _image_data_uri(ASSET_DIR / "united-kingdom-flag-icon.png")
 
     st.markdown(
         f"""
         <style>
+        section[data-testid="stSidebar"] {{
+            width: 245px !important;
+            min-width: 245px !important;
+            background-color: #151922;
+            border-right: 1px solid #252c37;
+        }}
+
+        section[data-testid="stSidebar"] > div {{
+            width: 245px !important;
+        }}
+
+        section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {{
+            gap: 0.35rem;
+        }}
+
+        section[data-testid="stSidebar"] .stButton {{
+            margin-bottom: -0.15rem;
+        }}
+
+        section[data-testid="stSidebar"] .stButton > button {{
+            min-height: 2.1rem;
+            padding-top: 0.20rem;
+            padding-bottom: 0.20rem;
+            border-radius: 0.45rem;
+            border: 1px solid #343c49;
+            background-color: transparent;
+        }}
+
+        section[data-testid="stSidebar"] .stButton > button:hover {{
+            border-color: #4f6878;
+            background-color: #202733;
+        }}
+
+        section[data-testid="stSidebar"] .stButton > button[kind="primary"] {{
+            background-color: #39566B;
+            border-color: #56768C;
+            color: white;
+        }}
+
+        section[data-testid="stSidebar"] .stButton > button[kind="primary"]:hover {{
+            background-color: #46697F;
+            border-color: #65879C;
+        }}
+
+        section[data-testid="stSidebar"] hr {{
+            margin-top: 0.65rem;
+            margin-bottom: 0.65rem;
+            border-color: #303744;
+        }}
+
+        section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {{
+            margin-top: 0.25rem;
+            margin-bottom: 0.05rem;
+        }}
+
         .st-key-decimal_eu button,
         .st-key-decimal_uk button {{
-            width: 2.6rem;
-            height: 2.6rem;
-            min-width: 2.6rem;
+            width: 2.35rem;
+            height: 2.35rem;
+            min-width: 2.35rem;
+            min-height: 2.35rem;
             padding: 0;
             border-radius: 50%;
             overflow: hidden;
@@ -66,45 +140,50 @@ def apply_app_style() -> None:
             background-image: url("{uk_flag}");
             background-size: 145%;
         }}
+
+        .st-key-sidebar_controls [data-testid="stDateInput"] {{
+            width: 100%;
+        }}
         </style>
         """,
         unsafe_allow_html=True,
     )
 
-def render_compact_controls(scan_function: Callable[[], int]) -> tuple[bool, date, date]:
+
+def render_sidebar_controls(
+    scan_function: Callable[[], int],
+) -> tuple[bool, date, date]:
     """
-    Render number-format, date-range, and data-import controls.
+    Render global application controls inside the sidebar.
 
     Args:
         scan_function: Function used to scan and import new files.
 
     Returns:
-        True if European decimal formatting is selected.
-        start_date: selected start date
-        end_date: selected end date
+        Decimal format selection and inclusive date range.
     """
     if "decimal_comma" not in st.session_state:
         st.session_state.decimal_comma = True
 
-    decimal_col, start_col, end_col, extract_col, _ = st.columns(
-        [1.2, 1.4, 1.4, 1.5, 5.5],
-        vertical_alignment="bottom",
-    )
+    if "dashboard_date_range" not in st.session_state:
+        st.session_state.dashboard_date_range = (
+            st.session_state.transfer_start_date,
+            st.session_state.transfer_end_date,
+        )
 
-    with decimal_col:
-        st.caption("Decimal Selection")
+    with st.container(key="sidebar_controls"):
+        st.caption("FORMAT")
 
-        eu_col, uk_col = st.columns(2)
+        eu_col, uk_col, spacer_col = st.columns(
+            [1, 1, 2.3],
+            vertical_alignment="center",
+        )
 
         with eu_col:
             st.button(
                 "",
                 key="decimal_eu",
-                type=(
-                    "primary"
-                    if st.session_state.decimal_comma
-                    else "secondary"
-                ),
+                type="primary" if st.session_state.decimal_comma else "secondary",
                 on_click=_set_decimal_format,
                 args=(True,),
             )
@@ -113,51 +192,63 @@ def render_compact_controls(scan_function: Callable[[], int]) -> tuple[bool, dat
             st.button(
                 "",
                 key="decimal_uk",
-                type=(
-                    "primary"
-                    if not st.session_state.decimal_comma
-                    else "secondary"
-                ),
+                type="primary" if not st.session_state.decimal_comma else "secondary",
                 on_click=_set_decimal_format,
                 args=(False,),
             )
 
-    with start_col:
-        start_date = st.date_input(
-            "From",
-            value=st.session_state.transfer_start_date,
-            key="transfer_start_date",
+        st.caption("PERIOD")
+
+        selected_range = st.date_input(
+            "Period",
+            key="dashboard_date_range",
             format="DD.MM.YYYY",
+            label_visibility="collapsed",
         )
 
-    with end_col:
-        end_date = st.date_input(
-            "To",
-            value=st.session_state.transfer_end_date,
-            key="transfer_end_date",
-            format="DD.MM.YYYY",
+        if isinstance(selected_range, tuple) and len(selected_range) == 2:
+            start_date, end_date = selected_range
+        else:
+            start_date = st.session_state.transfer_start_date
+            end_date = st.session_state.transfer_end_date
+
+        st.session_state.transfer_start_date = start_date
+        st.session_state.transfer_end_date = end_date
+
+        range_col, extract_col = st.columns(
+            [1, 2],
+            vertical_alignment="center",
         )
 
-    with extract_col:
-        st.caption("\u00a0")
+        with range_col:
+            st.button(
+                "All",
+                key="full_date_range",
+                help="Show full available data range",
+                width="stretch",
+                on_click=_set_full_date_range,
+            )
 
-        if st.button(
-            "Extract New Data",
-            width="content",
-        ):
-            imported_files = scan_function()
+        with extract_col:
+            if st.button(
+                "Extract",
+                key="extract_new_data",
+                help="Scan source folders and import new files",
+                width="stretch",
+            ):
+                imported_files = scan_function()
 
-            if imported_files:
-                st.toast(
-                    f"{imported_files} new file(s) imported.",
-                    icon="✅",
-                    duration="infinite",
-                )
-            else:
-                st.toast(
-                    "No new files found.",
-                    icon="ℹ️",
-                    duration="infinite",
-                )
+                if imported_files:
+                    st.toast(
+                        f"{imported_files} new file(s) imported.",
+                        icon="✅",
+                        duration="infinite",
+                    )
+                else:
+                    st.toast(
+                        "No new files found.",
+                        icon="ℹ️",
+                        duration="infinite",
+                    )
 
     return st.session_state.decimal_comma, start_date, end_date

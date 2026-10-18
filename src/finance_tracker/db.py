@@ -40,7 +40,8 @@ def init_db() -> None:
                 card_number TEXT,
                 extractor TEXT NOT NULL,
                 raw_folder TEXT NOT NULL UNIQUE,
-
+                quarterly_folder TEXT,
+                quarterly_extractor TEXT,
                 FOREIGN KEY(institution_id) REFERENCES institutions(id)
             )
         """))
@@ -213,6 +214,148 @@ def init_db() -> None:
             )
         )
 
+        # broker snapshot positions
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_positions (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    instrument_id INTEGER NOT NULL,
+                    quantity REAL NOT NULL,
+                    statement_price REAL NOT NULL,
+                    market_value REAL NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'EUR',
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE,
+
+                    FOREIGN KEY (instrument_id)
+                        REFERENCES instruments (id),
+
+                    UNIQUE (
+                        broker_snapshot_id,
+                        instrument_id
+                    )
+                )
+                """
+            )
+        )
+
+        # broker snapshot fees
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_fees (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    fee_type TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'EUR',
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+
+        # broker snapshot income
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_income (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    income_type TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'EUR',
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+
+        # broker snapshot cashflows
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_cashflows (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    flow_type TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    amount REAL NOT NULL,
+                    currency TEXT NOT NULL DEFAULT 'EUR',
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+
+        # broker snapshot trades
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_trades (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    trade_at TEXT NOT NULL,
+                    transaction_type TEXT NOT NULL,
+                    execution_venue TEXT,
+                    instrument_id INTEGER NOT NULL,
+                    quantity REAL NOT NULL,
+                    unit_price REAL,
+                    fx_rate REAL,
+                    total_amount REAL,
+                    fee REAL,
+                    currency TEXT NOT NULL DEFAULT 'EUR',
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE,
+
+                    FOREIGN KEY (instrument_id)
+                        REFERENCES instruments (id)
+                )
+                """
+            )
+        )
+
+        # broker snapshot performance
+        connection.execute(
+            text(
+                """
+                CREATE TABLE IF NOT EXISTS broker_snapshot_performance (
+                    id INTEGER PRIMARY KEY,
+                    broker_snapshot_id INTEGER NOT NULL,
+                    period_label TEXT NOT NULL,
+                    valuation_date TEXT,
+                    market_value REAL,
+                    net_flow REAL,
+                    portfolio_return_period REAL,
+                    portfolio_return_since_start REAL,
+                    benchmark_return_period REAL,
+                    benchmark_return_since_start REAL,
+
+                    FOREIGN KEY (broker_snapshot_id)
+                        REFERENCES broker_snapshots (id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+        )
+
         # indices
         # broker transactions for account on date (booking date)
         connection.execute(
@@ -250,6 +393,45 @@ def init_db() -> None:
                 """
                 CREATE INDEX IF NOT EXISTS ix_broker_snapshots_account_date
                 ON broker_snapshots(account_id, date)
+                """
+            )
+        )
+
+        # broker snapshot positions snapshot
+        connection.execute(
+            text(
+                """
+                CREATE INDEX IF NOT EXISTS
+                    ix_broker_snapshot_positions_snapshot
+                ON broker_snapshot_positions (
+                    broker_snapshot_id
+                )
+                """
+            )
+        )
+
+        # broker snapshot trades snapshot
+        connection.execute(
+            text(
+                """
+                CREATE INDEX IF NOT EXISTS
+                    ix_broker_snapshot_trades_snapshot
+                ON broker_snapshot_trades (
+                    broker_snapshot_id
+                )
+                """
+            )
+        )
+
+        # broker snapshot performance snapshot
+        connection.execute(
+            text(
+                """
+                CREATE INDEX IF NOT EXISTS
+                    ix_broker_snapshot_performance_snapshot
+                ON broker_snapshot_performance (
+                    broker_snapshot_id
+                )
                 """
             )
         )

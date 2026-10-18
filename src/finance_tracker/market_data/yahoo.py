@@ -13,32 +13,48 @@ OPENFIGI_TO_YAHOO_SUFFIX = {
     "GR": ".DE",  # German composite fallback
 }
 
+YAHOO_SYMBOL_OVERRIDES = {
+    "JE00BN2CJ301": "WGLD.PA",
+}
+
 
 def build_yahoo_symbol(
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
+    price_lookup_key: str | None = None,
 ) -> str:
     """
-    Build a Yahoo Finance symbol from an OpenFIGI ticker and exchange.
+    Build a Yahoo Finance symbol.
 
     Args:
-        ticker: OpenFIGI ticker.
+        ticker: Exchange ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
 
     Returns:
         Yahoo Finance symbol.
-    """
-    if exchange is None:
-        return ticker
 
-    suffix = OPENFIGI_TO_YAHOO_SUFFIX.get(exchange, "")
+    Raises:
+        ValueError: If no Yahoo symbol can be constructed.
+    """
+    if price_lookup_key:
+        return price_lookup_key
+
+    if not ticker or not exchange:
+        raise ValueError("Ticker and exchange are required when no Yahoo lookup key is configured.")
+
+    suffix = OPENFIGI_TO_YAHOO_SUFFIX.get(exchange)
+
+    if suffix is None:
+        raise ValueError(f"Unsupported OpenFIGI exchange code: {exchange}")
 
     return f"{ticker}{suffix}"
 
 
 def get_latest_price(
-    ticker: str,
+    ticker: str | None,
     exchange: str | None = None,
+    price_lookup_key: str | None = None,
 ) -> float:
     """
     Retrieve the latest available closing price.
@@ -46,6 +62,7 @@ def get_latest_price(
     Args:
         ticker: OpenFIGI ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
 
     Returns:
         Latest available closing price.
@@ -56,6 +73,7 @@ def get_latest_price(
     yahoo_symbol = build_yahoo_symbol(
         ticker=ticker,
         exchange=exchange,
+        price_lookup_key=price_lookup_key,
     )
 
     history = yf.Ticker(yahoo_symbol).history(
@@ -65,25 +83,22 @@ def get_latest_price(
     )
 
     if history.empty:
-        raise RuntimeError(
-            f"No Yahoo Finance price data found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No Yahoo Finance price data found for {yahoo_symbol}.")
 
     close = history["Close"].dropna()
 
     if close.empty:
-        raise RuntimeError(
-            f"No closing price found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No closing price found for {yahoo_symbol}.")
 
     return float(close.iloc[-1])
 
 
 def get_daily_prices(
-    ticker: str,
+    ticker: str | None,
     start_date: date,
     end_date: date,
     exchange: str | None = None,
+    price_lookup_key: str | None = None,
 ) -> pd.DataFrame:
     """
     Retrieve historical daily closing prices.
@@ -93,6 +108,7 @@ def get_daily_prices(
         start_date: Inclusive start date.
         end_date: Inclusive end date.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
 
     Returns:
         DataFrame containing date and closing price.
@@ -103,6 +119,7 @@ def get_daily_prices(
     yahoo_symbol = build_yahoo_symbol(
         ticker=ticker,
         exchange=exchange,
+        price_lookup_key=price_lookup_key,
     )
 
     history = yf.download(
@@ -115,9 +132,7 @@ def get_daily_prices(
     )
 
     if history.empty:
-        raise RuntimeError(
-            f"No Yahoo Finance history found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No Yahoo Finance history found for {yahoo_symbol}.")
 
     result = history.reset_index()[["Date", "Close"]].copy()
 
@@ -126,9 +141,7 @@ def get_daily_prices(
         "price",
     ]
 
-    result["date"] = pd.to_datetime(
-        result["date"]
-    ).dt.date
+    result["date"] = pd.to_datetime(result["date"]).dt.date
 
     result["price"] = pd.to_numeric(
         result["price"],
@@ -140,31 +153,30 @@ def get_daily_prices(
     ).reset_index(drop=True)
 
     if result.empty:
-        raise RuntimeError(
-            f"No valid closing prices found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No valid closing prices found for {yahoo_symbol}.")
 
     return result
 
 
 def get_price_on_or_after(
-    ticker: str,
+    ticker: str | None,
     target_date: date,
     exchange: str | None = None,
+    price_lookup_key: str | None = None,
 ) -> dict:
     """
     Return the first available closing price on or after a target date.
 
-    If the target date predates Yahoo Finance history for the instrument,
-    the earliest available closing price is returned.
+    If the target date predates Yahoo Finance history for the instrument, the earliest available closing price is
+    returned.
 
-    If the target date is later than the available history, the latest
-    available closing price is returned.
+    If the target date is later than the available history, the latest available closing price is returned.
 
     Args:
         ticker: OpenFIGI ticker.
         target_date: Requested valuation date.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
 
     Returns:
         Dictionary containing the actual price date and closing price.
@@ -175,6 +187,7 @@ def get_price_on_or_after(
     yahoo_symbol = build_yahoo_symbol(
         ticker=ticker,
         exchange=exchange,
+        price_lookup_key=price_lookup_key,
     )
 
     history = yf.Ticker(yahoo_symbol).history(
@@ -184,16 +197,12 @@ def get_price_on_or_after(
     )
 
     if history.empty:
-        raise RuntimeError(
-            f"No Yahoo Finance history found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No Yahoo Finance history found for {yahoo_symbol}.")
 
     history = history[["Close"]].dropna()
 
     if history.empty:
-        raise RuntimeError(
-            f"No closing prices found for {yahoo_symbol}."
-        )
+        raise RuntimeError(f"No closing prices found for {yahoo_symbol}.")
 
     history_dates = pd.Series(
         history.index.date,

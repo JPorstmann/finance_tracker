@@ -7,6 +7,11 @@ from finance_tracker.instruments import (
 from finance_tracker.market_data.openfigi import resolve_isins
 
 
+YAHOO_SYMBOL_OVERRIDES = {
+    "JE00BN2CJ301": "WGLD.PA",
+}
+
+
 def resolve_unmapped_instruments(
     connection: Connection,
 ) -> int:
@@ -57,8 +62,8 @@ def resolve_unmapped_instruments(
             exchange=exchange,
             mic_code=None,
             currency="EUR",
-            price_provider="twelve_data",
-            price_lookup_key=f"{ticker}:{exchange}",
+            price_provider="yahoo",
+            price_lookup_key=YAHOO_SYMBOL_OVERRIDES.get(isin),
             mapping_status="auto_resolved",
         )
 

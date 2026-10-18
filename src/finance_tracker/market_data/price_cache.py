@@ -113,6 +113,7 @@ def _cache_price_range(
     instrument_id: int,
     ticker: str,
     exchange: str | None,
+    price_lookup_key: str | None,
     start_date: date,
     end_date: date,
     currency: str,
@@ -127,6 +128,7 @@ def _cache_price_range(
         instrument_id: Database instrument ID.
         ticker: OpenFIGI ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
         start_date: Inclusive start date.
         end_date: Inclusive end date.
         currency: Trading currency.
@@ -141,6 +143,7 @@ def _cache_price_range(
         prices = get_daily_prices(
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             start_date=start_date,
             end_date=end_date,
         )
@@ -158,12 +161,12 @@ def _cache_price_range(
 
     return len(prices)
 
-
 def _cache_earliest_available_price(
     connection: Connection,
     instrument_id: int,
     ticker: str,
     exchange: str | None,
+    price_lookup_key: str | None,
     target_date: date,
     currency: str,
 ) -> int:
@@ -175,6 +178,7 @@ def _cache_earliest_available_price(
         instrument_id: Database instrument ID.
         ticker: OpenFIGI ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
         target_date: Requested historical date.
         currency: Trading currency.
 
@@ -185,6 +189,7 @@ def _cache_earliest_available_price(
         result = get_price_on_or_after(
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             target_date=target_date,
         )
     except RuntimeError:
@@ -200,12 +205,12 @@ def _cache_earliest_available_price(
 
     return 1
 
-
 def cache_price_history(
     connection: Connection,
     instrument_id: int,
     ticker: str,
     exchange: str | None,
+    price_lookup_key: str | None,
     start_date: date,
     end_date: date,
     currency: str = "EUR",
@@ -213,17 +218,17 @@ def cache_price_history(
     """
     Retrieve and cache missing Yahoo historical prices.
 
-    Existing cached data is reused. Missing history before the earliest
-    cached price and after the latest cached price is fetched separately.
+    Existing cached data is reused. Missing history before the earliest cached price and after the latest cached price
+    is fetched separately.
 
-    If Yahoo has no data for an older requested range, the earliest available
-    Yahoo price is cached instead.
+    If Yahoo has no data for an older requested range, the earliest available Yahoo price is cached instead.
 
     Args:
         connection: Active database connection.
         instrument_id: Database instrument ID.
         ticker: OpenFIGI ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
         start_date: Requested inclusive history start date.
         end_date: Requested inclusive history end date.
         currency: Trading currency.
@@ -242,6 +247,7 @@ def cache_price_history(
             instrument_id=instrument_id,
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             start_date=start_date,
             end_date=end_date,
             currency=currency,
@@ -255,6 +261,7 @@ def cache_price_history(
             instrument_id=instrument_id,
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             target_date=start_date,
             currency=currency,
         )
@@ -269,6 +276,7 @@ def cache_price_history(
             instrument_id=instrument_id,
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             start_date=start_date,
             end_date=left_end,
             currency=currency,
@@ -282,6 +290,7 @@ def cache_price_history(
                 instrument_id=instrument_id,
                 ticker=ticker,
                 exchange=exchange,
+                price_lookup_key=price_lookup_key,
                 target_date=start_date,
                 currency=currency,
             )
@@ -294,6 +303,7 @@ def cache_price_history(
             instrument_id=instrument_id,
             ticker=ticker,
             exchange=exchange,
+            price_lookup_key=price_lookup_key,
             start_date=right_start,
             end_date=end_date,
             currency=currency,
@@ -301,27 +311,27 @@ def cache_price_history(
 
     return fetched_rows
 
-
 def cache_price_for_date(
     connection: Connection,
     instrument_id: int,
     ticker: str,
     exchange: str | None,
+    price_lookup_key: str | None,
     target_date: date,
     currency: str = "EUR",
 ) -> dict:
     """
     Retrieve and cache a price for a requested date.
 
-    Yahoo's first available price is used if the requested date predates
-    available history. If the requested date is later than available
-    history, the latest available price is used.
+    Yahoo's first available price is used if the requested date predates available history. If the requested date is
+    later than available history, the latest available price is used.
 
     Args:
         connection: Active database connection.
         instrument_id: Database instrument ID.
         ticker: OpenFIGI ticker.
         exchange: OpenFIGI exchange code.
+        price_lookup_key: Explicit Yahoo Finance symbol override.
         target_date: Requested valuation date.
         currency: Trading currency.
 
@@ -331,6 +341,7 @@ def cache_price_for_date(
     result = get_price_on_or_after(
         ticker=ticker,
         exchange=exchange,
+        price_lookup_key=price_lookup_key,
         target_date=target_date,
     )
 
@@ -349,7 +360,6 @@ def cache_price_for_date(
         "currency": currency,
         "source": PRICE_SOURCE,
     }
-
 
 def load_cached_price_on_or_after(
     connection: Connection,
@@ -413,6 +423,56 @@ def load_cached_price_on_or_after(
                 "source": PRICE_SOURCE,
             },
         ).mappings().first()
+
+    if price is None:
+        return None
+
+    return {
+        "price_date": date.fromisoformat(str(price["price_date"])),
+        "price": float(price["price"]),
+        "currency": price["currency"],
+        "source": price["source"],
+    }
+
+
+def load_cached_price_on_or_before(
+    connection: Connection,
+    instrument_id: int,
+    target_date: date,
+) -> dict | None:
+    """
+    Load the latest cached price on or before a requested date.
+
+    Args:
+        connection: Active database connection.
+        instrument_id: Database instrument ID.
+        target_date: Requested valuation date.
+
+    Returns:
+        Cached price row or None if no suitable price exists.
+    """
+    price = connection.execute(
+        text(
+            """
+            SELECT
+                price_date,
+                price,
+                currency,
+                source
+            FROM security_prices
+            WHERE instrument_id = :instrument_id
+              AND source = :source
+              AND price_date <= :target_date
+            ORDER BY price_date DESC
+            LIMIT 1
+            """
+        ),
+        {
+            "instrument_id": instrument_id,
+            "source": PRICE_SOURCE,
+            "target_date": target_date.isoformat(),
+        },
+    ).mappings().first()
 
     if price is None:
         return None

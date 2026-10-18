@@ -173,6 +173,7 @@ def _update_price_cache(
             start_date=first_transaction_date,
             end_date=date.today(),
             currency=instrument["currency"] or "EUR",
+            price_lookup_key=instrument["price_lookup_key"],
         )
 
     earliest_price_date = _load_earliest_cached_price_date(

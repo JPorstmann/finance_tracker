@@ -71,6 +71,7 @@ def sync_accounts(path: str | Path = ACCOUNTS_CONFIG) -> None:
             )
 
         # Add missing accounts.
+        # Add missing accounts.
         for account_key, account in config["accounts"].items():
             connection.execute(
                 text("""
@@ -82,7 +83,9 @@ def sync_accounts(path: str | Path = ACCOUNTS_CONFIG) -> None:
                         currency,
                         raw_folder,
                         iban,
-                        extractor
+                        extractor,
+                        quarterly_folder,
+                        quarterly_extractor
                     )
                     VALUES (
                         :key,
@@ -96,7 +99,9 @@ def sync_accounts(path: str | Path = ACCOUNTS_CONFIG) -> None:
                         :currency,
                         :raw_folder,
                         :iban,
-                        :extractor
+                        :extractor,
+                        :quarterly_folder,
+                        :quarterly_extractor
                     )
                 """),
                 {
@@ -108,5 +113,23 @@ def sync_accounts(path: str | Path = ACCOUNTS_CONFIG) -> None:
                     "raw_folder": account["raw_folder"],
                     "iban": account.get("iban"),
                     "extractor": account["extractor"],
+                    "quarterly_folder": account.get("quarterly_folder"),
+                    "quarterly_extractor": account.get("quarterly_extractor"),
+                },
+            )
+
+            # Synchronize optional quarterly statement configuration for existing accounts.
+            connection.execute(
+                text("""
+                    UPDATE accounts
+                    SET
+                        quarterly_folder = :quarterly_folder,
+                        quarterly_extractor = :quarterly_extractor
+                    WHERE key = :key
+                """),
+                {
+                    "key": account_key,
+                    "quarterly_folder": account.get("quarterly_folder"),
+                    "quarterly_extractor": account.get("quarterly_extractor"),
                 },
             )

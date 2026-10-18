@@ -619,3 +619,539 @@ def create_monthly_cash_flow(
     fig.update_layout(annotations=annotations)
 
     return fig
+
+
+def create_broker_allocation_donut(
+    holdings_df: pd.DataFrame,
+    decimal_comma: bool = True,
+    maximum_slices: int = 8,
+) -> go.Figure:
+    """
+    Create a portfolio allocation donut.
+
+    Args:
+        holdings_df: Holdings containing name and market_value columns.
+        decimal_comma: Use European number formatting if True.
+        maximum_slices: Maximum number of individually displayed positions.
+
+    Returns:
+        Portfolio allocation donut figure.
+
+    Raises:
+        ValueError: If no positive holdings are available.
+    """
+    holdings = holdings_df[
+        ["name", "market_value"]
+    ].copy()
+
+    holdings = holdings[
+        holdings["market_value"] > 0
+    ].sort_values(
+        "market_value",
+        ascending=False,
+    )
+
+    if holdings.empty:
+        raise ValueError("At least one positive holding is required.")
+
+    total_value = holdings["market_value"].sum()
+
+    if len(holdings) > maximum_slices:
+        visible = holdings.iloc[: maximum_slices - 1].copy()
+        other_value = holdings.iloc[maximum_slices - 1:]["market_value"].sum()
+
+        other = pd.DataFrame(
+            [
+                {
+                    "name": "Other",
+                    "market_value": other_value,
+                }
+            ]
+        )
+
+        holdings = pd.concat(
+            [visible, other],
+            ignore_index=True,
+        )
+
+    holdings["allocation"] = holdings["market_value"] / total_value * 100
+
+    custom_data = [
+        [
+            format_number(row.market_value, decimal_comma),
+            format_number(row.allocation, decimal_comma),
+        ]
+        for row in holdings.itertuples()
+    ]
+
+    fig = go.Figure(
+        go.Pie(
+            labels=holdings["name"],
+            values=holdings["market_value"],
+            hole=0.62,
+            customdata=custom_data,
+            textinfo="none",
+            sort=False,
+            hovertemplate=(
+                "<b>%{label}</b><br>"
+                "%{customdata[0]} €<br>"
+                "%{customdata[1]} %"
+                "<extra></extra>"
+            ),
+        )
+    )
+
+    fig.add_annotation(
+        x=0.5,
+        y=0.5,
+        text=(
+            "Securities<br>"
+            f"<b>{format_number(total_value, decimal_comma)} €</b>"
+        ),
+        showarrow=False,
+        align="center",
+        font={"size": 15},
+    )
+
+    fig.update_layout(
+        height=380,
+        showlegend=True,
+        legend={
+            "orientation": "v",
+            "x": 1.02,
+            "y": 0.5,
+            "xanchor": "left",
+            "yanchor": "middle",
+        },
+        margin={
+            "t": 15,
+            "b": 15,
+            "l": 10,
+            "r": 10,
+        },
+    )
+
+    return fig
+
+
+def create_broker_top_holdings(
+    holdings_df: pd.DataFrame,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create a horizontal bar chart for the largest broker holdings.
+
+    Args:
+        holdings_df: Valued holdings containing name, market_value and allocation.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Horizontal holdings allocation chart.
+    """
+    if holdings_df.empty:
+        raise ValueError("At least one holding is required.")
+
+    holdings = holdings_df.copy()
+
+    if "allocation" not in holdings.columns:
+        total_value = float(holdings["market_value"].sum())
+
+        holdings["allocation"] = (
+            holdings["market_value"] / total_value * 100
+            if total_value
+            else 0.0
+        )
+
+    holdings = holdings.sort_values(
+        "allocation",
+        ascending=True,
+    )
+
+    holdings["display_name"] = holdings["name"].map(
+        lambda value: _wrap_label(
+            str(value),
+            max_length=30,
+        )
+    )
+
+    custom_data = [
+        [
+            row.name,
+            format_number(row.market_value, decimal_comma),
+            format_number(row.allocation, decimal_comma),
+        ]
+        for row in holdings.itertuples()
+    ]
+
+    fig = go.Figure()
+
+    fig.add_bar(
+        x=holdings["allocation"],
+        y=holdings["display_name"],
+        orientation="h",
+        customdata=custom_data,
+        text=[
+            f"{format_number(value, decimal_comma)} %"
+            for value in holdings["allocation"]
+        ],
+        textposition="outside",
+        hovertemplate=(
+            "<b>%{customdata[0]}</b><br>"
+            "Value: %{customdata[1]} €<br>"
+            "Allocation: %{customdata[2]} %"
+            "<extra></extra>"
+        ),
+    )
+
+    fig.update_layout(
+        height=280,
+        showlegend=False,
+        margin={
+            "t": 10,
+            "b": 20,
+            "l": 10,
+            "r": 55,
+        },
+        xaxis_title=None,
+        yaxis_title=None,
+    )
+
+    fig.update_xaxes(
+        showgrid=False,
+        showticklabels=False,
+        zeroline=False,
+        range=[
+            0,
+            max(
+                float(holdings["allocation"].max()) * 1.2,
+                1.0,
+            ),
+        ],
+    )
+
+    fig.update_yaxes(
+        showgrid=False,
+        automargin=True,
+        tickfont={
+            "size": 10,
+        },
+    )
+
+    return fig
+
+
+def create_broker_snapshot_history(
+    snapshot_df: pd.DataFrame,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create official broker portfolio-value history.
+
+    Args:
+        snapshot_df: Broker snapshots ordered by date.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Portfolio-value history figure.
+
+    Raises:
+        ValueError: If no snapshot history is available.
+    """
+    if snapshot_df.empty:
+        raise ValueError("At least one broker snapshot is required.")
+
+    snapshots = snapshot_df.copy()
+    snapshots["date"] = pd.to_datetime(snapshots["date"])
+
+    fig = go.Figure()
+
+    fig.add_scatter(
+        x=snapshots["date"],
+        y=snapshots["total_value"],
+        mode="lines+markers",
+        name="Portfolio Value",
+        customdata=[
+            format_number(value, decimal_comma)
+            for value in snapshots["total_value"]
+        ],
+        hovertemplate="%{customdata} €<extra></extra>",
+        line={"width": 3},
+    )
+
+    if "securities_value" in snapshots:
+        fig.add_scatter(
+            x=snapshots["date"],
+            y=snapshots["securities_value"],
+            mode="lines+markers",
+            name="Securities",
+            customdata=[
+                format_number(value, decimal_comma)
+                for value in snapshots["securities_value"]
+            ],
+            hovertemplate="%{customdata} €<extra></extra>",
+            line={"width": 1.5},
+        )
+
+    fig.update_layout(
+        height=360,
+        hovermode="x unified",
+        separators=",." if decimal_comma else ".,",
+        xaxis_title=None,
+        yaxis_title="EUR",
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": 1.08,
+        },
+        margin={
+            "t": 35,
+            "b": 25,
+            "l": 20,
+            "r": 20,
+        },
+    )
+
+    fig.update_xaxes(
+        tickformat="%d.%m.%Y",
+        hoverformat="%d.%m.%Y",
+    )
+
+    return fig
+
+
+def create_broker_value_history(
+    history_df: pd.DataFrame,
+    snapshot_df: pd.DataFrame | None = None,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create a historical broker portfolio valuation chart.
+
+    Reconstructed portfolio values are shown as a line. Official broker
+    snapshots are displayed as separate diamond markers where available.
+
+    Args:
+        history_df: Historical reconstructed broker valuations.
+        snapshot_df: Optional official broker snapshots.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Portfolio history figure.
+
+    Raises:
+        ValueError: If no historical valuations are available.
+    """
+    if history_df.empty:
+        raise ValueError("At least one historical valuation is required.")
+
+    history = history_df.copy()
+    history["date"] = pd.to_datetime(history["date"])
+
+    hover_data = [
+        [
+            format_number(row.market_value, decimal_comma),
+            int(row.valued_positions),
+            int(row.position_count),
+            "Complete" if row.complete else "Partial",
+        ]
+        for row in history.itertuples()
+    ]
+
+    fig = go.Figure()
+
+    fig.add_scatter(
+        x=history["date"],
+        y=history["market_value"],
+        mode="lines+markers",
+        name="Reconstructed Value",
+        line={
+            "color": BALANCE_COLOR,
+            "width": 3,
+        },
+        marker={
+            "size": 8,
+        },
+        customdata=hover_data,
+        hovertemplate=(
+            "<b>%{x|%d.%m.%Y}</b><br>"
+            "Reconstructed value: %{customdata[0]} €<br>"
+            "Valued positions: %{customdata[1]} / %{customdata[2]}<br>"
+            "History: %{customdata[3]}"
+            "<extra></extra>"
+        ),
+    )
+
+    if snapshot_df is not None and not snapshot_df.empty:
+        snapshots = snapshot_df.copy()
+        snapshots["date"] = pd.to_datetime(snapshots["date"])
+
+        snapshot_hover_data = [
+            format_number(value, decimal_comma)
+            for value in snapshots["securities_value"]
+        ]
+
+        fig.add_scatter(
+            x=snapshots["date"],
+            y=snapshots["securities_value"],
+            mode="markers",
+            name="Official Statement",
+            marker={
+                "size": 16,
+                "symbol": "diamond",
+                "color": "#D6A84B",
+                "line": {
+                    "width": 2,
+                    "color": "#FFFFFF",
+                },
+            },
+            customdata=snapshot_hover_data,
+            hovertemplate=(
+                "<b>Official statement</b><br>"
+                "%{x|%d.%m.%Y}<br>"
+                "Securities value: %{customdata} €"
+                "<extra></extra>"
+            ),
+        )
+
+    fig.update_layout(
+        height=380,
+        hovermode="x unified",
+        separators=",." if decimal_comma else ".,",
+        xaxis_title=None,
+        yaxis_title="EUR",
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": 1.08,
+            "xanchor": "left",
+            "yanchor": "bottom",
+        },
+        margin={
+            "t": 55,
+            "b": 30,
+            "l": 20,
+            "r": 20,
+        },
+    )
+
+    fig.update_xaxes(
+        tickformat="%b %Y",
+        hoverformat="%d.%m.%Y",
+        showgrid=False,
+    )
+
+    fig.update_yaxes(
+        showgrid=True,
+        zeroline=False,
+    )
+
+    return fig
+
+
+def create_asset_allocation_donut(
+    allocation_df: pd.DataFrame,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create an asset-class allocation donut.
+
+    Args:
+        allocation_df: Portfolio asset-class allocation.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Asset allocation donut figure.
+    """
+    if allocation_df.empty:
+        raise ValueError("Asset allocation is empty.")
+
+    total_value = allocation_df["market_value"].sum()
+
+    custom_data = [
+        [
+            format_number(row.market_value, decimal_comma),
+            format_number(row.allocation, decimal_comma),
+        ]
+        for row in allocation_df.itertuples()
+    ]
+
+    fig = go.Figure(
+        go.Pie(
+            labels=allocation_df["label"],
+            values=allocation_df["market_value"],
+            hole=0.62,
+            sort=False,
+            textinfo="none",
+            customdata=custom_data,
+            hovertemplate=(
+                "<b>%{label}</b><br>"
+                "%{customdata[0]} €<br>"
+                "%{customdata[1]} %"
+                "<extra></extra>"
+            ),
+        )
+    )
+
+    fig.add_annotation(
+        x=0.5,
+        y=0.5,
+        text=(
+            "Portfolio<br>"
+            f"<b>{format_number(total_value, decimal_comma)} €</b>"
+        ),
+        showarrow=False,
+        align="center",
+    )
+
+    fig.update_layout(
+        height=380,
+        showlegend=True,
+        legend={
+            "orientation": "v",
+            "x": 1.02,
+            "y": 0.5,
+            "xanchor": "left",
+            "yanchor": "middle",
+        },
+        margin={
+            "t": 15,
+            "b": 15,
+            "l": 10,
+            "r": 10,
+        },
+    )
+
+    return fig
+
+def _wrap_label(
+    text: str,
+    max_length: int = 28,
+) -> str:
+    """
+    Wrap a label into multiple Plotly lines.
+
+    Args:
+        text: Label text.
+        max_length: Approximate maximum characters per line.
+
+    Returns:
+        Label containing Plotly line breaks.
+    """
+    words = text.split()
+
+    lines = []
+    current_line = []
+
+    for word in words:
+        candidate = " ".join(current_line + [word])
+
+        if current_line and len(candidate) > max_length:
+            lines.append(" ".join(current_line))
+            current_line = [word]
+        else:
+            current_line.append(word)
+
+    if current_line:
+        lines.append(" ".join(current_line))
+
+    return "<br>".join(lines)
