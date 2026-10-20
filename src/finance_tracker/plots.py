@@ -34,6 +34,7 @@ def _get_asset_colors(count: int) -> list[str]:
     positions = [0.5] if count == 1 else [0.01 + index * (0.98 / (count - 1)) for index in range(count)]
     return px.colors.sample_colorscale(px.colors.sequential.Tealgrn, positions)
 
+
 def get_account_colors(accounts: list[str]) -> dict[str, str]:
     """
     Assign stable colors to account names.
@@ -46,6 +47,7 @@ def get_account_colors(accounts: list[str]) -> dict[str, str]:
     """
     colors = _get_asset_colors(len(accounts))
     return dict(zip(accounts, colors))
+
 
 def _get_donut_layout(account_count: int) -> tuple[list[float], list[float], int]:
     """
@@ -68,6 +70,40 @@ def _get_donut_layout(account_count: int) -> tuple[list[float], list[float], int
     figure_height = max(420, 255 + account_count * 44)
 
     return x_domain, y_domain, figure_height
+
+
+def _wrap_label(
+    text: str,
+    max_length: int = 28,
+) -> str:
+    """
+    Wrap a label into multiple Plotly lines.
+
+    Args:
+        text: Label text.
+        max_length: Approximate maximum characters per line.
+
+    Returns:
+        Label containing Plotly line breaks.
+    """
+    words = text.split()
+
+    lines = []
+    current_line = []
+
+    for word in words:
+        candidate = " ".join(current_line + [word])
+
+        if current_line and len(candidate) > max_length:
+            lines.append(" ".join(current_line))
+            current_line = [word]
+        else:
+            current_line.append(word)
+
+    if current_line:
+        lines.append(" ".join(current_line))
+
+    return "<br>".join(lines)
 
 
 def create_bank_plot(
@@ -214,6 +250,7 @@ def create_bank_plot(
     )
 
     return fig
+
 
 def create_account_donut(overview_df: pd.DataFrame,
                          account_colors: dict[str, str],
@@ -435,6 +472,7 @@ def create_transfer_sankey(flow_df: pd.DataFrame,
     )
 
     return fig
+
 
 def create_monthly_cash_flow(
     transaction_df: pd.DataFrame,
@@ -927,7 +965,7 @@ def create_broker_value_history(
     """
     Create a historical broker portfolio valuation chart.
 
-    Reconstructed portfolio values are shown as a line. Official broker
+    Reconstructed total account values are shown as a line. Official broker
     snapshots are displayed as separate diamond markers where available.
 
     Args:
@@ -947,23 +985,44 @@ def create_broker_value_history(
     history = history_df.copy()
     history["date"] = pd.to_datetime(history["date"])
 
-    hover_data = [
-        [
-            format_number(row.market_value, decimal_comma),
-            int(row.valued_positions),
-            int(row.position_count),
-            "Complete" if row.complete else "Partial",
-        ]
-        for row in history.itertuples()
-    ]
+    value_column = "total_value" if "total_value" in history.columns else "market_value"
+    has_cash = "cash_value" in history.columns
+    has_securities = "securities_value" in history.columns
+
+    hover_data = []
+
+    for row in history.itertuples(index=False):
+        total_value = float(getattr(row, value_column))
+        securities_value = (
+            float(getattr(row, "securities_value"))
+            if has_securities
+            else total_value
+        )
+        cash_value = getattr(row, "cash_value", None) if has_cash else None
+        cash_text = (
+            format_number(float(cash_value), decimal_comma)
+            if cash_value is not None and pd.notna(cash_value)
+            else "Unavailable"
+        )
+
+        hover_data.append(
+            [
+                format_number(total_value, decimal_comma),
+                format_number(securities_value, decimal_comma),
+                cash_text,
+                int(row.valued_positions),
+                int(row.position_count),
+                "Complete" if row.complete else "Partial",
+            ]
+        )
 
     fig = go.Figure()
 
     fig.add_scatter(
         x=history["date"],
-        y=history["market_value"],
+        y=history[value_column],
         mode="lines+markers",
-        name="Reconstructed Value",
+        name="Portfolio Value",
         line={
             "color": BALANCE_COLOR,
             "width": 3,
@@ -974,9 +1033,11 @@ def create_broker_value_history(
         customdata=hover_data,
         hovertemplate=(
             "<b>%{x|%d.%m.%Y}</b><br>"
-            "Reconstructed value: %{customdata[0]} €<br>"
-            "Valued positions: %{customdata[1]} / %{customdata[2]}<br>"
-            "History: %{customdata[3]}"
+            "Portfolio value: %{customdata[0]} €<br>"
+            "Securities: %{customdata[1]} €<br>"
+            "Cash: %{customdata[2]} €<br>"
+            "Valued positions: %{customdata[3]} / %{customdata[4]}<br>"
+            "History: %{customdata[5]}"
             "<extra></extra>"
         ),
     )
@@ -985,14 +1046,24 @@ def create_broker_value_history(
         snapshots = snapshot_df.copy()
         snapshots["date"] = pd.to_datetime(snapshots["date"])
 
+        snapshot_value_column = (
+            "total_value"
+            if "total_value" in snapshots.columns
+            else "securities_value"
+        )
+
         snapshot_hover_data = [
-            format_number(value, decimal_comma)
-            for value in snapshots["securities_value"]
+            [
+                format_number(float(row.total_value), decimal_comma),
+                format_number(float(row.securities_value), decimal_comma),
+                format_number(float(row.cash_value), decimal_comma),
+            ]
+            for row in snapshots.itertuples(index=False)
         ]
 
         fig.add_scatter(
             x=snapshots["date"],
-            y=snapshots["securities_value"],
+            y=snapshots[snapshot_value_column],
             mode="markers",
             name="Official Statement",
             marker={
@@ -1008,7 +1079,9 @@ def create_broker_value_history(
             hovertemplate=(
                 "<b>Official statement</b><br>"
                 "%{x|%d.%m.%Y}<br>"
-                "Securities value: %{customdata} €"
+                "Portfolio value: %{customdata[0]} €<br>"
+                "Securities: %{customdata[1]} €<br>"
+                "Cash: %{customdata[2]} €"
                 "<extra></extra>"
             ),
         )
@@ -1123,35 +1196,181 @@ def create_asset_allocation_donut(
 
     return fig
 
-def _wrap_label(
-    text: str,
-    max_length: int = 28,
-) -> str:
+
+def create_broker_income_cost_chart(
+    income_df: pd.DataFrame,
+    decimal_comma: bool = True,
+) -> go.Figure:
     """
-    Wrap a label into multiple Plotly lines.
+    Create a monthly broker income, fee, and tax chart.
+
+    Income is plotted above zero. Fees and taxes retain their signed cash-flow
+    direction, so costs appear below zero and tax refunds can appear above zero.
 
     Args:
-        text: Label text.
-        max_length: Approximate maximum characters per line.
+        income_df: Monthly income and cost aggregation.
+        decimal_comma: Use European number formatting if True.
 
     Returns:
-        Label containing Plotly line breaks.
+        Relative monthly income and cost bar chart.
     """
-    words = text.split()
+    if income_df.empty:
+        raise ValueError("At least one income or cost period is required.")
 
-    lines = []
-    current_line = []
+    data = income_df.copy()
+    data["date"] = pd.to_datetime(data["date"])
 
-    for word in words:
-        candidate = " ".join(current_line + [word])
+    fig = go.Figure()
 
-        if current_line and len(candidate) > max_length:
-            lines.append(" ".join(current_line))
-            current_line = [word]
-        else:
-            current_line.append(word)
+    series = (
+        ("Income", "income", POSITIVE_COLOR),
+        ("Fees", "fees", NEGATIVE_COLOR),
+        ("Taxes", "taxes", "#B98F8F"),
+    )
 
-    if current_line:
-        lines.append(" ".join(current_line))
+    for label, column, color in series:
+        values = data[column].fillna(0.0)
 
-    return "<br>".join(lines)
+        fig.add_bar(
+            x=data["date"],
+            y=values,
+            name=label,
+            marker={
+                "color": color,
+                "line": {
+                    "color": EDGE_COLOR,
+                    "width": 0.5,
+                },
+            },
+            customdata=[
+                format_number(value, decimal_comma)
+                for value in values
+            ],
+            hovertemplate=(
+                f"<b>{label}</b><br>"
+                "%{x|%b %Y}<br>"
+                "%{customdata} €"
+                "<extra></extra>"
+            ),
+        )
+
+    fig.update_layout(
+        barmode="relative",
+        hovermode="x unified",
+        separators=",." if decimal_comma else ".,",
+        showlegend=True,
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "y": 1.05,
+            "xanchor": "left",
+            "yanchor": "bottom",
+        },
+        xaxis_title=None,
+        yaxis_title="EUR",
+        margin={
+            "t": 35,
+            "b": 25,
+            "l": 10,
+            "r": 10,
+        },
+    )
+
+    fig.update_xaxes(
+        tickformat="%b %Y",
+        hoverformat="%b %Y",
+        showgrid=False,
+    )
+
+    fig.update_yaxes(
+        zeroline=True,
+        zerolinewidth=1,
+    )
+
+    return fig
+
+
+def create_broker_overview_history(
+    history_df: pd.DataFrame,
+    decimal_comma: bool = True,
+) -> go.Figure:
+    """
+    Create combined broker-account portfolio history.
+
+    Args:
+        history_df: Combined broker history.
+        decimal_comma: Use European number formatting if True.
+
+    Returns:
+        Combined broker portfolio history figure.
+    """
+    if history_df.empty:
+        raise ValueError("At least one historical valuation is required.")
+
+    history = history_df.copy()
+    history["date"] = pd.to_datetime(history["date"])
+
+    custom_data = [
+        [
+            format_number(float(row.total_value), decimal_comma),
+            format_number(float(row.securities_value), decimal_comma),
+            format_number(float(row.cash_value), decimal_comma),
+            "Complete" if row.complete else "Partial",
+        ]
+        for row in history.itertuples(index=False)
+    ]
+
+    fig = go.Figure()
+
+    fig.add_scatter(
+        x=history["date"],
+        y=history["total_value"],
+        mode="lines+markers",
+        name="Broker Portfolio",
+        line={
+            "color": BALANCE_COLOR,
+            "width": 3,
+        },
+        marker={
+            "size": 8,
+        },
+        customdata=custom_data,
+        hovertemplate=(
+            "<b>%{x|%d.%m.%Y}</b><br>"
+            "Portfolio value: %{customdata[0]} €<br>"
+            "Securities: %{customdata[1]} €<br>"
+            "Cash: %{customdata[2]} €<br>"
+            "History: %{customdata[3]}"
+            "<extra></extra>"
+        ),
+    )
+
+    fig.update_layout(
+        height=380,
+        hovermode="x unified",
+        separators=",." if decimal_comma else ".,",
+        xaxis_title=None,
+        yaxis_title="EUR",
+        showlegend=False,
+        margin={
+            "t": 20,
+            "b": 30,
+            "l": 20,
+            "r": 20,
+        },
+    )
+
+    fig.update_xaxes(
+        tickformat="%b %Y",
+        hoverformat="%d.%m.%Y",
+        showgrid=False,
+    )
+
+    fig.update_yaxes(
+        showgrid=True,
+        zeroline=False,
+    )
+
+    return fig
+
+

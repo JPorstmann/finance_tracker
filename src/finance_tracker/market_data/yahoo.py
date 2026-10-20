@@ -13,10 +13,6 @@ OPENFIGI_TO_YAHOO_SUFFIX = {
     "GR": ".DE",  # German composite fallback
 }
 
-YAHOO_SYMBOL_OVERRIDES = {
-    "JE00BN2CJ301": "WGLD.PA",
-}
-
 
 def build_yahoo_symbol(
     ticker: str | None,
@@ -41,7 +37,9 @@ def build_yahoo_symbol(
         return price_lookup_key
 
     if not ticker or not exchange:
-        raise ValueError("Ticker and exchange are required when no Yahoo lookup key is configured.")
+        raise ValueError(
+            "Ticker and exchange are required when no Yahoo lookup key is configured."
+        )
 
     suffix = OPENFIGI_TO_YAHOO_SUFFIX.get(exchange)
 
@@ -83,7 +81,9 @@ def get_latest_price(
     )
 
     if history.empty:
-        raise RuntimeError(f"No Yahoo Finance price data found for {yahoo_symbol}.")
+        raise RuntimeError(
+            f"No Yahoo Finance price data found for {yahoo_symbol}."
+        )
 
     close = history["Close"].dropna()
 
@@ -132,7 +132,9 @@ def get_daily_prices(
     )
 
     if history.empty:
-        raise RuntimeError(f"No Yahoo Finance history found for {yahoo_symbol}.")
+        raise RuntimeError(
+            f"No Yahoo Finance history found for {yahoo_symbol}."
+        )
 
     result = history.reset_index()[["Date", "Close"]].copy()
 
@@ -153,7 +155,9 @@ def get_daily_prices(
     ).reset_index(drop=True)
 
     if result.empty:
-        raise RuntimeError(f"No valid closing prices found for {yahoo_symbol}.")
+        raise RuntimeError(
+            f"No valid closing prices found for {yahoo_symbol}."
+        )
 
     return result
 
@@ -167,10 +171,11 @@ def get_price_on_or_after(
     """
     Return the first available closing price on or after a target date.
 
-    If the target date predates Yahoo Finance history for the instrument, the earliest available closing price is
-    returned.
+    If the target date predates Yahoo Finance history for the instrument,
+    the earliest available closing price is returned.
 
-    If the target date is later than the available history, the latest available closing price is returned.
+    If the target date is later than the available history, the latest available
+    closing price is returned.
 
     Args:
         ticker: OpenFIGI ticker.
@@ -197,7 +202,9 @@ def get_price_on_or_after(
     )
 
     if history.empty:
-        raise RuntimeError(f"No Yahoo Finance history found for {yahoo_symbol}.")
+        raise RuntimeError(
+            f"No Yahoo Finance history found for {yahoo_symbol}."
+        )
 
     history = history[["Close"]].dropna()
 

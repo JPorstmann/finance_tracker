@@ -21,12 +21,18 @@ from finance_tracker.queries import (
 from finance_tracker.transfer_matcher import find_transfer_candidates, set_transfer_status
 from finance_tracker.views.cash_accounts import render_cash_account
 from finance_tracker.views.broker_accounts import render_broker_account
+from finance_tracker.views.broker_overview import render_broker_overview
+from finance_tracker.views.global_overview import render_global_overview
+from finance_tracker.views.transaction_qa import render_broker_transaction_qa
+from finance_tracker.views.ticker_review import render_ticker_review
 
 from finance_tracker.market_data.resolver import resolve_unmapped_instruments
 from finance_tracker.market_data.sync import (
     sync_instrument_metadata,
     sync_market_prices,
 )
+from finance_tracker.market_data.ticker_review import refresh_ticker_review_queue
+
 
 
 CASH_ACCOUNT_TYPES = {"checking", "savings", "credit_card"}
@@ -65,6 +71,7 @@ def scan_and_match() -> int:
         sync_market_prices()
 
     sync_instrument_metadata()
+    refresh_ticker_review_queue()
 
     find_transfer_candidates()
 
@@ -113,9 +120,7 @@ def _navigation_button(label: str, view: str, key: str) -> None:
     )
 
 
-def render_sidebar(
-    accounts: pd.DataFrame,
-) -> tuple[bool, date, date]:
+def render_sidebar(accounts: pd.DataFrame) -> tuple[bool, date, date]:
     """
     Render global controls and application navigation.
 
@@ -184,10 +189,26 @@ def render_sidebar(
 
         st.divider()
 
+        st.caption("ACCOUNT TRANSFERS REVIEW")
+
         _navigation_button(
             label="Transfers",
             view="transfers",
             key="nav_transfers",
+        )
+
+        st.divider()
+
+        st.caption("DATA QUALITY")
+        _navigation_button(
+            label="Transaction QA",
+            view="transaction_qa",
+            key="nav_transaction_qa",
+        )
+        _navigation_button(
+            label="Ticker Review",
+            view="ticker_review",
+            key="nav_ticker_review",
         )
 
     return decimal_comma, start_date, end_date
@@ -195,7 +216,6 @@ def render_sidebar(
 
 def render_main_overview(
     accounts: pd.DataFrame,
-    account_colors: dict[str, str],
     start_date: date,
     end_date: date,
     decimal_comma: bool,
@@ -205,91 +225,16 @@ def render_main_overview(
 
     Args:
         accounts: Configured accounts.
-        account_colors: Stable account color mapping.
         start_date: Inclusive selected start date.
         end_date: Inclusive selected end date.
         decimal_comma: Use European number formatting if True.
     """
-    st.header("Overview")
-
-    overview = []
-
-    for account in accounts.itertuples():
-        balance_df = load_balances(account.id)
-
-        if balance_df.empty:
-            continue
-
-        latest = balance_df.iloc[-1]
-
-        overview.append(
-            {
-                "Institution": account.institution,
-                "Account": account.name,
-                "Value": latest["value"],
-                "Date": latest["date"].date(),
-            }
-        )
-
-    if not overview:
-        st.info("No account balances available.")
-        return
-
-    overview_df = pd.DataFrame(overview)
-
-    donut = create_account_donut(
-        overview_df,
+    render_global_overview(
+        accounts=accounts,
+        start_date=start_date,
+        end_date=end_date,
         decimal_comma=decimal_comma,
-        account_colors=account_colors,
     )
-
-    st.plotly_chart(
-        donut,
-        width="stretch",
-    )
-
-    st.subheader("Transfers between accounts")
-
-    transfer_flows = load_transfer_flows(
-        start_date=start_date.isoformat(),
-        end_date=end_date.isoformat(),
-    )
-
-    if transfer_flows.empty:
-        st.info("No confirmed transfers available for the selected period.")
-    else:
-        sankey = create_transfer_sankey(
-            transfer_flows,
-            account_colors=account_colors,
-            decimal_comma=decimal_comma,
-        )
-
-        left, center, right = st.columns([1, 5, 1])
-
-        with center:
-            st.plotly_chart(
-                sankey,
-                width="stretch",
-            )
-
-    with st.expander("Account Details"):
-        overview_display = overview_df.copy()
-
-        overview_display["Value"] = overview_display["Value"].apply(
-            lambda value: f"{format_number(value, decimal_comma)} €"
-        )
-
-        st.dataframe(
-            overview_display,
-            hide_index=True,
-            width="stretch",
-            column_config={
-                "Date": st.column_config.DateColumn(
-                    "Date",
-                    format="DD.MM.YYYY",
-                ),
-            },
-        )
 
 
 def render_cash_overview(
@@ -356,11 +301,17 @@ def render_cash_overview(
 
     balance_col, flow_col, account_col = st.columns(3)
 
-    balance_col.metric("Combined Balance",f"{format_number(current_balance, decimal_comma)} €")
+    balance_col.metric(
+        "Combined Balance",
+        f"{format_number(current_balance, decimal_comma)} €",
+    )
 
-    flow_col.metric("Net Cash Flow",f"{format_number(period_cash_flow, decimal_comma)} €")
+    flow_col.metric(
+        "Net Cash Flow",
+        f"{format_number(period_cash_flow, decimal_comma)} €",
+    )
 
-    account_col.metric("Accounts", str(len(cash_accounts)),)
+    account_col.metric("Accounts", str(len(cash_accounts)))
 
     cash_display = pd.DataFrame(rows)
 
@@ -383,25 +334,6 @@ def render_cash_overview(
             ),
         },
     )
-
-
-def render_broker_overview(accounts: pd.DataFrame) -> None:
-    """
-    Render the temporary broker-account overview shell.
-
-    Args:
-        accounts: Configured accounts.
-    """
-    st.header("Broker Accounts")
-    st.caption("Combined overview of investment accounts.")
-
-    broker_accounts = accounts[accounts["account_type"].isin(BROKER_ACCOUNT_TYPES)]
-
-    if broker_accounts.empty:
-        st.info("No broker accounts configured.")
-        return
-
-    st.info("Broker portfolio aggregation will be added in the next implementation step.")
 
 
 def render_account_view(
@@ -447,7 +379,9 @@ def render_account_view(
         )
         return
 
-    st.warning(f"No dedicated view is available for account type '{account.account_type}'.")
+    st.warning(
+        f"No dedicated view is available for account type '{account.account_type}'."
+    )
 
 
 def render_transfers(decimal_comma: bool) -> None:
@@ -613,7 +547,6 @@ def main() -> None:
     if selected_view == "overview":
         render_main_overview(
             accounts=accounts,
-            account_colors=account_colors,
             start_date=start_date,
             end_date=end_date,
             decimal_comma=decimal_comma,
@@ -630,7 +563,12 @@ def main() -> None:
         return
 
     if selected_view == "broker_overview":
-        render_broker_overview(accounts)
+        render_broker_overview(
+            accounts=accounts,
+            start_date=start_date,
+            end_date=end_date,
+            decimal_comma=decimal_comma,
+        )
         return
 
     if selected_view == "transfers":
@@ -647,6 +585,14 @@ def main() -> None:
             end_date=end_date,
             decimal_comma=decimal_comma,
         )
+        return
+
+    if selected_view == "transaction_qa":
+        render_broker_transaction_qa(decimal_comma=decimal_comma)
+        return
+
+    if selected_view == "ticker_review":
+        render_ticker_review(decimal_comma=decimal_comma)
         return
 
     st.session_state.selected_view = "overview"

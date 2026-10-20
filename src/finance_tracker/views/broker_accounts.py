@@ -9,8 +9,9 @@ from finance_tracker.formatter import format_number
 from finance_tracker.holdings import reconstruct_holdings
 from finance_tracker.plots import (
     create_asset_allocation_donut,
+    create_broker_income_cost_chart,
+    create_broker_top_holdings,
     create_broker_value_history,
-    create_broker_top_holdings
 )
 from finance_tracker.queries import (
     load_broker_snapshot_positions,
@@ -20,8 +21,12 @@ from finance_tracker.queries import (
     load_latest_broker_snapshot,
 )
 from finance_tracker.snapshot_validation import validate_snapshot
+from finance_tracker.broker_analytics import (
+    build_broker_income_cost_history,
+    build_broker_total_value_history,
+    calculate_broker_performance,
+)
 from finance_tracker.valuation import (
-    build_broker_value_history,
     value_broker_account,
 )
 
@@ -165,13 +170,13 @@ def _calculate_cash_flow_summary(
     income = data.loc[
         data["transaction_type"].isin(INCOME_TRANSACTION_TYPES),
         "amount",
-    ].clip(lower=0).sum()
+    ].sum()
 
     tax_mask = (
-        data["transaction_type"].eq("tax")
-        | data["transaction_subtype"].str.contains("tax", na=False)
+            data["transaction_type"].eq("tax")
+            | data["transaction_subtype"].str.contains("tax", na=False)
     )
-    taxes = abs(data.loc[tax_mask, "amount"].clip(upper=0).sum())
+    taxes = data.loc[tax_mask, "amount"].sum()
 
     fee_column = pd.to_numeric(
         data.get("fees", pd.Series(index=data.index, dtype=float)),
@@ -189,7 +194,7 @@ def _calculate_cash_flow_summary(
         "income": float(income),
         "fees": float(fees),
         "taxes": float(taxes),
-        "net_income": float(income - taxes - fees),
+        "net_income": float(income + taxes - fees),
         "transaction_count": len(data),
     }
 
@@ -222,7 +227,7 @@ def _load_history(
     end_date: date,
 ) -> pd.DataFrame:
     """Load broker value history once for the page render."""
-    return build_broker_value_history(
+    return build_broker_total_value_history(
         account_id=account_id,
         start_date=start_date,
         end_date=end_date,
@@ -246,7 +251,13 @@ def render_broker_account(
         end_date=end_date.isoformat(),
     )
     cash_flow = _calculate_cash_flow_summary(transactions)
+    income_history = build_broker_income_cost_history(transactions)
     history = _load_history(
+        account_id=account.id,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    performance = calculate_broker_performance(
         account_id=account.id,
         start_date=start_date,
         end_date=end_date,
@@ -278,6 +289,7 @@ def render_broker_account(
         snapshot=snapshot,
         history=history,
         valuation_summary=valuation_summary,
+        performance=performance,
         cash_flow=cash_flow,
         decimal_comma=decimal_comma,
     )
@@ -292,7 +304,9 @@ def render_broker_account(
     _render_dashboard_detail_row(
         holdings=holdings,
         valuation_summary=valuation_summary,
+        performance=performance,
         cash_flow=cash_flow,
+        income_history=income_history,
         decimal_comma=decimal_comma,
     )
 
@@ -303,10 +317,6 @@ def render_broker_account(
         decimal_comma=decimal_comma,
     )
 
-    _render_account_overview(
-        cash_flow=cash_flow,
-        decimal_comma=decimal_comma,
-    )
 
     _render_broker_transactions(
         transactions=transactions,
@@ -337,20 +347,25 @@ def _render_headline_metrics(
     snapshot: dict | None,
     history: pd.DataFrame,
     valuation_summary: dict | None,
+    performance: dict,
     cash_flow: dict[str, float | int],
     decimal_comma: bool,
 ) -> None:
-    """Render the five headline metrics from the dashboard mock-up."""
+    """Render the five headline broker metrics."""
     current_value = None
     invested_capital = None
     gain_loss = None
     return_pct = None
 
-    if snapshot is not None:
-        if not history.empty:
-            current_value = float(history.iloc[-1]["market_value"])
-        else:
-            current_value = float(snapshot["securities_value"] or 0.0)
+    if performance.get("available"):
+        current_value = float(performance["end_value"])
+        invested_capital = performance.get("invested_capital")
+        gain_loss = float(performance["investment_gain"])
+        return_pct = performance.get("money_weighted_return_pct")
+    elif not history.empty:
+        current_value = float(history.iloc[-1]["market_value"])
+    elif snapshot is not None:
+        current_value = float(snapshot["total_value"] or 0.0)
     elif valuation_summary is not None:
         current_value = float(valuation_summary["market_value"])
         invested_capital = float(valuation_summary["cost_basis"])
@@ -362,39 +377,35 @@ def _render_headline_metrics(
     value_col.metric(
         "Portfolio Value",
         _format_currency(current_value, decimal_comma),
-        help=(
-            "Current reconstructed securities value. Cash is not added after an official "
-            "snapshot until broker cash reconstruction is implemented."
-            if snapshot is not None
-            else "Current reconstructed market value."
-        ),
+        help="Current securities plus reconstructed broker cash where a reliable cash anchor exists.",
     )
 
     capital_col.metric(
         "Invested Capital",
-        _format_currency(invested_capital, decimal_comma),
+        _format_currency(
+            float(invested_capital) if invested_capital is not None else None,
+            decimal_comma,
+        ),
         help=(
-            "Unavailable when the imported transaction history starts after the portfolio was opened."
-            if snapshot is not None
-            else "Current reconstructed cost basis."
+            "Net external contributions since account inception when the imported history starts with a deposit. "
+            "Otherwise this remains unavailable rather than being inferred."
         ),
     )
 
     gain_col.metric(
-        "Total Gain / Loss",
+        "Gain / Loss",
         _format_currency(gain_loss, decimal_comma),
-        delta=(
-            _format_percentage(return_pct, decimal_comma, signed=True)
-            if return_pct is not None
-            else None
-        ),
-        help="Currently reflects unrealized gain/loss where complete cost-basis history is available.",
+        help="Investment gain over the effective selected performance period after external cash flows.",
     )
 
     return_col.metric(
-        "Return",
-        _format_percentage(return_pct, decimal_comma, signed=True),
-        help="A proper money-weighted/time-weighted performance metric will replace this where required.",
+        "MWR",
+        _format_percentage(
+            float(return_pct) if return_pct is not None else None,
+            decimal_comma,
+            signed=True,
+        ),
+        help="Annualized money-weighted return (XIRR), accounting for the timing of deposits and withdrawals.",
     )
 
     income_col.metric(
@@ -403,15 +414,21 @@ def _render_headline_metrics(
         help="Dividends, distributions and interest in the selected date range.",
     )
 
-    if snapshot is not None:
+    if performance.get("available"):
+        effective_start = performance["effective_start_date"]
+        if effective_start != performance["requested_start_date"]:
+            st.caption(
+                "Performance starts at the first reliable valuation anchor on "
+                f"{effective_start.strftime('%d.%m.%Y')}."
+            )
+    elif snapshot is not None:
         snapshot_date = pd.Timestamp(snapshot["date"]).strftime("%d.%m.%Y")
         st.caption(
-            f"Latest official statement: {snapshot_date} · current securities value is reconstructed "
-            "forward from the official snapshot anchor."
+            f"Latest official statement: {snapshot_date}. Performance is unavailable for the selected "
+            "period because a complete opening and closing valuation could not be established."
         )
     else:
         st.caption("Current portfolio reconstructed from transaction history and cached Yahoo prices.")
-
 
 def _render_history_and_allocation(
     history: pd.DataFrame,
@@ -461,22 +478,31 @@ def _render_history_and_allocation(
 def _render_dashboard_detail_row(
     holdings: pd.DataFrame,
     valuation_summary: dict | None,
+    performance: dict,
     cash_flow: dict[str, float | int],
+    income_history: pd.DataFrame,
     decimal_comma: bool,
 ) -> None:
-    """Render the Performance, Income and Top Holdings row from the mock-up."""
+    """Render Performance, Income and Top Holdings."""
     performance_col, income_col, holdings_col = st.columns(3, gap="large")
 
     with performance_col:
         st.subheader("Performance")
 
-        if valuation_summary is None:
-            st.metric("Return", "—")
-            st.caption(
-                "Performance requires complete invested-capital history. The later performance view "
-                "will use cash-flow-aware metrics rather than an inferred return."
+        if performance.get("available"):
+            st.metric(
+                "Investment Gain",
+                _format_currency(float(performance["investment_gain"]), decimal_comma),
+                delta=_format_percentage(
+                    performance.get("money_weighted_return_pct"),
+                    decimal_comma,
+                    signed=True,
+                ),
             )
-        else:
+            st.caption(
+                "MWR is annualized XIRR and accounts for the timing of external cash flows."
+            )
+        elif valuation_summary is not None:
             st.metric(
                 "Unrealized P/L",
                 _format_currency(float(valuation_summary["unrealized_gain"]), decimal_comma),
@@ -486,27 +512,36 @@ def _render_dashboard_detail_row(
                     signed=True,
                 ),
             )
-            st.caption("Current market value relative to reconstructed cost basis.")
+            st.caption("Cash-flow-aware performance is unavailable for this period.")
+        else:
+            st.metric("Return", "—")
+            st.caption("No complete performance period is available.")
 
     with income_col:
-        st.subheader("Income")
-        income_metric, cost_metric = st.columns(2)
-        income_metric.metric(
-            "Income",
-            _format_currency(float(cash_flow["income"]), decimal_comma),
+        st.subheader("Income / Costs")
+
+        if income_history.empty:
+            st.info("No income, fee, or tax transactions are available in the selected date range.")
+        else:
+            figure = create_broker_income_cost_chart(
+                income_df=income_history,
+                decimal_comma=decimal_comma,
+            )
+            figure.update_layout(
+                height=260,
+                margin={
+                    "t": 5,
+                    "b": 25,
+                    "l": 10,
+                    "r": 10,
+                },
+            )
+            st.plotly_chart(figure, width="stretch")
+
+        st.caption(
+            "Selected range · Net income: "
+            f"{_format_currency(float(cash_flow['net_income']), decimal_comma)}"
         )
-        cost_metric.metric(
-            "Fees + Taxes",
-            _format_currency(
-                float(cash_flow["fees"]) + float(cash_flow["taxes"]),
-                decimal_comma,
-            ),
-        )
-        st.metric(
-            "Net Income",
-            _format_currency(float(cash_flow["net_income"]), decimal_comma),
-        )
-        st.caption("Selected date range. A monthly income/cost chart will replace this summary.")
 
     with holdings_col:
         _render_top_holdings(
@@ -515,22 +550,13 @@ def _render_dashboard_detail_row(
             compact=True,
         )
 
-
 def _render_top_holdings(
     holdings: pd.DataFrame,
     decimal_comma: bool,
     limit: int = 5,
     compact: bool = False,
 ) -> None:
-    """
-    Render the largest portfolio positions as a horizontal bar chart.
-
-    Args:
-        holdings: Valued portfolio holdings.
-        decimal_comma: Use European number formatting if True.
-        limit: Maximum number of holdings to display.
-        compact: Use the compact dashboard variant if True.
-    """
+    """Render the largest portfolio positions as a horizontal bar chart."""
     st.subheader("Top Holdings")
 
     if holdings.empty or "market_value" not in holdings.columns:
@@ -547,17 +573,8 @@ def _render_top_holdings(
         return
 
     total_value = float(valid["market_value"].sum())
-
-    valid["allocation"] = (
-        valid["market_value"] / total_value * 100
-    )
-
-    top = (
-        valid
-        .nlargest(limit, "market_value")
-        .copy()
-        .sort_values("market_value", ascending=True)
-    )
+    valid["allocation"] = valid["market_value"] / total_value * 100
+    top = valid.nlargest(limit, "market_value").copy()
 
     figure = create_broker_top_holdings(
         holdings_df=top,
@@ -575,11 +592,7 @@ def _render_top_holdings(
             },
         )
 
-    st.plotly_chart(
-        figure,
-        width="stretch",
-    )
-
+    st.plotly_chart(figure, width="stretch")
 
 def _render_holdings_table(
     holdings: pd.DataFrame,
@@ -686,51 +699,6 @@ def _render_holdings_table(
         width="stretch",
         column_config=column_config,
     )
-
-
-def _render_account_overview(
-    cash_flow: dict[str, float | int],
-    decimal_comma: bool,
-) -> None:
-    """Render expanded selected-period account information."""
-    with st.expander("Account Overview"):
-        first_row = st.columns(4)
-        first_row[0].metric(
-            "Deposits",
-            _format_currency(float(cash_flow["deposits"]), decimal_comma),
-        )
-        first_row[1].metric(
-            "Withdrawals",
-            _format_currency(float(cash_flow["withdrawals"]), decimal_comma),
-        )
-        first_row[2].metric(
-            "External Cash Flow",
-            _format_currency(float(cash_flow["external_cash_flow"]), decimal_comma),
-        )
-        first_row[3].metric(
-            "Transactions",
-            str(cash_flow["transaction_count"]),
-        )
-
-        second_row = st.columns(4)
-        second_row[0].metric(
-            "Income",
-            _format_currency(float(cash_flow["income"]), decimal_comma),
-        )
-        second_row[1].metric(
-            "Fees",
-            _format_currency(float(cash_flow["fees"]), decimal_comma),
-        )
-        second_row[2].metric(
-            "Taxes",
-            _format_currency(float(cash_flow["taxes"]), decimal_comma),
-        )
-        second_row[3].metric(
-            "Net Income",
-            _format_currency(float(cash_flow["net_income"]), decimal_comma),
-        )
-
-        st.caption("Cash-flow metrics reflect the currently selected date range.")
 
 
 def _render_broker_transactions(

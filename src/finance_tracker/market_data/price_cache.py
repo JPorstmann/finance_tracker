@@ -111,7 +111,7 @@ def _load_cached_date_range(
 def _cache_price_range(
     connection: Connection,
     instrument_id: int,
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
     price_lookup_key: str | None,
     start_date: date,
@@ -164,7 +164,7 @@ def _cache_price_range(
 def _cache_earliest_available_price(
     connection: Connection,
     instrument_id: int,
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
     price_lookup_key: str | None,
     target_date: date,
@@ -208,7 +208,7 @@ def _cache_earliest_available_price(
 def cache_price_history(
     connection: Connection,
     instrument_id: int,
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
     price_lookup_key: str | None,
     start_date: date,
@@ -218,10 +218,11 @@ def cache_price_history(
     """
     Retrieve and cache missing Yahoo historical prices.
 
-    Existing cached data is reused. Missing history before the earliest cached price and after the latest cached price
-    is fetched separately.
+    Existing cached data is reused. Missing history before the earliest cached price
+    and after the latest cached price is fetched separately.
 
-    If Yahoo has no data for an older requested range, the earliest available Yahoo price is cached instead.
+    If Yahoo has no data for an older requested range, the earliest available
+    Yahoo price is cached instead.
 
     Args:
         connection: Active database connection.
@@ -314,7 +315,7 @@ def cache_price_history(
 def cache_price_for_date(
     connection: Connection,
     instrument_id: int,
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
     price_lookup_key: str | None,
     target_date: date,
@@ -323,8 +324,9 @@ def cache_price_for_date(
     """
     Retrieve and cache a price for a requested date.
 
-    Yahoo's first available price is used if the requested date predates available history. If the requested date is
-    later than available history, the latest available price is used.
+    Yahoo's first available price is used if the requested date predates
+    available history. If the requested date is later than available history,
+    the latest available price is used.
 
     Args:
         connection: Active database connection.
