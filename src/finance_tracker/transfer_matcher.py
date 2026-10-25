@@ -9,11 +9,6 @@ from finance_tracker.extractors.common import card_reference_matches
 MAX_DATE_DIFFERENCE_DAYS = 5
 AMOUNT_TOLERANCE = 0.01
 
-BROKER_TRANSFER_TYPES = {
-    "deposit",
-    "withdrawal",
-}
-
 
 def _to_date(value: str | date | datetime) -> date:
     """Convert a database date value to a date."""
@@ -23,7 +18,7 @@ def _to_date(value: str | date | datetime) -> date:
     if isinstance(value, date):
         return value
 
-    return date.fromisoformat(value)
+    return date.fromisoformat(str(value))
 
 
 def _card_matches(
@@ -47,15 +42,8 @@ def _identifier_match(
     """
     Check whether transaction metadata identifies the opposite account.
 
-    Broker transactions generally do not contain owned-account identifiers,
-    so identifier matching naturally applies only where the metadata exists.
-
-    Args:
-        source: Outgoing transaction.
-        destination: Incoming transaction.
-
-    Returns:
-        Confidence and match method, or None.
+    Broker transactions normally have no counterparty identifiers, so they
+    naturally fall back to amount/date matching.
     """
     if (
         source["counterparty_iban"]
@@ -86,51 +74,34 @@ def _identifier_match(
 
 def _date_confidence(
     date_difference: int,
-    broker_match: bool = False,
 ) -> tuple[float, str]:
-    """
-    Return confidence for a transfer matched by amount and date.
-
-    Args:
-        date_difference: Difference between booking dates in days.
-        broker_match: Whether one endpoint belongs to a broker account.
-
-    Returns:
-        Confidence and match method.
-    """
-    prefix = "broker_" if broker_match else ""
-
+    """Return confidence for a transfer matched only by amount and date."""
     if date_difference == 0:
-        return 0.80, f"{prefix}amount+same_day"
+        return 0.80, "amount+same_day"
 
     if date_difference == 1:
-        return 0.75, f"{prefix}amount+1_day"
+        return 0.75, "amount+1_day"
 
     if date_difference == 2:
-        return 0.70, f"{prefix}amount+2_days"
+        return 0.70, "amount+2_days"
 
-    if date_difference == 3:
-        return 0.65, f"{prefix}amount+3_days"
-
-    if date_difference == 4:
-        return 0.60, f"{prefix}amount+4_days"
-
-    return 0.55, f"{prefix}amount+5_days"
+    return 0.65, f"amount+{date_difference}_days"
 
 
-def _load_cash_transactions() -> list[dict]:
+def _load_transactions() -> list[dict]:
     """
-    Load regular account transactions as transfer endpoints.
+    Load cash-account transactions and broker cash-flow transactions.
 
-    Returns:
-        Normalized cash-account transaction rows.
+    Only broker deposits and withdrawals participate in transfer matching.
+    Buy/sell/income rows are deliberately excluded.
     """
     with engine.connect() as connection:
-        rows = connection.execute(
+        cash_rows = connection.execute(
             text(
                 """
                 SELECT
                     transactions.id,
+                    'cash' AS transaction_source,
                     transactions.account_id,
                     transactions.date,
                     transactions.amount,
@@ -142,112 +113,86 @@ def _load_cash_transactions() -> list[dict]:
                 FROM transactions
                 JOIN accounts
                     ON transactions.account_id = accounts.id
-                ORDER BY transactions.date, transactions.id
                 """
             )
         ).mappings().all()
 
-    return [
-        {
-            "endpoint_type": "cash",
-            "id": row["id"],
-            "account_id": row["account_id"],
-            "date": row["date"],
-            "amount": float(row["amount"]),
-            "description": row["description"],
-            "counterparty_iban": row["counterparty_iban"],
-            "counterparty_card_number": row["counterparty_card_number"],
-            "account_iban": row["account_iban"],
-            "account_card_number": row["account_card_number"],
-        }
-        for row in rows
-    ]
-
-
-def _load_broker_transactions() -> list[dict]:
-    """
-    Load broker cash movements that can represent owned-account transfers.
-
-    Returns:
-        Normalized broker transaction rows.
-    """
-    with engine.connect() as connection:
-        rows = connection.execute(
+        broker_rows = connection.execute(
             text(
                 """
                 SELECT
                     broker_transactions.id,
+                    'broker' AS transaction_source,
                     broker_transactions.account_id,
-                    broker_transactions.booking_date,
+                    broker_transactions.booking_date AS date,
                     broker_transactions.amount,
                     broker_transactions.description,
-                    broker_transactions.transaction_type
+                    NULL AS counterparty_iban,
+                    NULL AS counterparty_card_number,
+                    accounts.iban AS account_iban,
+                    accounts.card_number AS account_card_number
                 FROM broker_transactions
+                JOIN accounts
+                    ON broker_transactions.account_id = accounts.id
                 WHERE broker_transactions.transaction_type IN (
                     'deposit',
                     'withdrawal'
                 )
-                  AND broker_transactions.amount IS NOT NULL
-                ORDER BY
-                    broker_transactions.booking_date,
-                    broker_transactions.id
+                  AND broker_transactions.parse_status = 'parsed'
                 """
             )
         ).mappings().all()
 
-    return [
-        {
-            "endpoint_type": "broker",
-            "id": row["id"],
-            "account_id": row["account_id"],
-            "date": row["booking_date"],
-            "amount": float(row["amount"]),
-            "description": row["description"],
-            "counterparty_iban": None,
-            "counterparty_card_number": None,
-            "account_iban": None,
-            "account_card_number": None,
-        }
-        for row in rows
+    rows = [
+        dict(row)
+        for row in (*cash_rows, *broker_rows)
     ]
 
-
-def _load_transfer_endpoints() -> list[dict]:
-    """
-    Load all transactions that may participate in owned-account transfers.
-
-    Returns:
-        Cash and broker transfer endpoints.
-    """
-    return (
-        _load_cash_transactions()
-        + _load_broker_transactions()
+    return sorted(
+        rows,
+        key=lambda row: (
+            _to_date(row["date"]),
+            row["transaction_source"],
+            int(row["id"]),
+        ),
     )
 
 
-def _endpoint_columns(
-    endpoint: dict,
-    prefix: str,
-) -> dict:
-    """
-    Build transfer-table endpoint values.
+def _transfer_columns_available() -> bool:
+    """Check whether broker-side transfer reference columns exist."""
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text("PRAGMA table_info(transfers)")
+        ).mappings().all()
 
-    Args:
-        endpoint: Normalized transfer endpoint.
-        prefix: Source or destination.
+    columns = {
+        str(row["name"])
+        for row in rows
+    }
 
-    Returns:
-        Transfer-table column values.
-    """
-    if endpoint["endpoint_type"] == "cash":
+    return {
+        "source_broker_transaction_id",
+        "destination_broker_transaction_id",
+    }.issubset(columns)
+
+
+def _transfer_reference(
+    transaction: dict,
+    side: str,
+) -> dict[str, int | None]:
+    """Build cash/broker foreign-key values for one transfer side."""
+    cash_key = f"{side}_transaction_id"
+    broker_key = f"{side}_broker_transaction_id"
+
+    if transaction["transaction_source"] == "broker":
         return {
-            f"{prefix}_transaction_id": endpoint["id"],
-            f"{prefix}_broker_transaction_id": None,
+            cash_key: None,
+            broker_key: int(transaction["id"]),
         }
 
     return {
-        f"{prefix}_transaction_id": None,
-        f"{prefix}_broker_transaction_id": endpoint["id"],
+        cash_key: int(transaction["id"]),
+        broker_key: None,
     }
 
 
@@ -255,26 +200,9 @@ def _transfer_exists(
     source: dict,
     destination: dict,
 ) -> bool:
-    """
-    Check whether a transfer candidate already exists.
-
-    Args:
-        source: Source endpoint.
-        destination: Destination endpoint.
-
-    Returns:
-        True when the endpoint pair already exists.
-    """
-    source_columns = _endpoint_columns(source, "source")
-    destination_columns = _endpoint_columns(
-        destination,
-        "destination",
-    )
-
-    params = {
-        **source_columns,
-        **destination_columns,
-    }
+    """Check whether the exact transaction pair already exists."""
+    source_refs = _transfer_reference(source, "source")
+    destination_refs = _transfer_reference(destination, "destination")
 
     with engine.connect() as connection:
         existing = connection.execute(
@@ -282,27 +210,18 @@ def _transfer_exists(
                 """
                 SELECT id
                 FROM transfers
-                WHERE
-                    (
-                        source_transaction_id
-                        IS :source_transaction_id
-                    )
-                  AND (
-                        source_broker_transaction_id
-                        IS :source_broker_transaction_id
-                    )
-                  AND (
-                        destination_transaction_id
-                        IS :destination_transaction_id
-                    )
-                  AND (
-                        destination_broker_transaction_id
-                        IS :destination_broker_transaction_id
-                    )
+                WHERE source_transaction_id IS :source_transaction_id
+                  AND source_broker_transaction_id IS :source_broker_transaction_id
+                  AND destination_transaction_id IS :destination_transaction_id
+                  AND destination_broker_transaction_id
+                      IS :destination_broker_transaction_id
                 LIMIT 1
                 """
             ),
-            params,
+            {
+                **source_refs,
+                **destination_refs,
+            },
         ).scalar_one_or_none()
 
     return existing is not None
@@ -315,41 +234,18 @@ def _store_transfer(
     confidence: float,
     match_method: str,
 ) -> bool:
-    """
-    Store a transfer candidate unless the endpoint pair already exists.
-
-    Args:
-        source: Outgoing transaction endpoint.
-        destination: Incoming transaction endpoint.
-        amount: Absolute transfer amount.
-        confidence: Match confidence.
-        match_method: Method used to identify the transfer.
-
-    Returns:
-        True if a new candidate was stored.
-    """
-    if _transfer_exists(source, destination):
+    """Store a transfer candidate unless the exact pair already exists."""
+    if _transfer_exists(
+        source=source,
+        destination=destination,
+    ):
         return False
 
-    source_columns = _endpoint_columns(
-        source,
-        "source",
-    )
-    destination_columns = _endpoint_columns(
-        destination,
-        "destination",
-    )
-
-    params = {
-        **source_columns,
-        **destination_columns,
-        "amount": amount,
-        "confidence": confidence,
-        "match_method": match_method,
-    }
+    source_refs = _transfer_reference(source, "source")
+    destination_refs = _transfer_reference(destination, "destination")
 
     with engine.begin() as connection:
-        connection.execute(
+        result = connection.execute(
             text(
                 """
                 INSERT INTO transfers (
@@ -374,61 +270,56 @@ def _store_transfer(
                 )
                 """
             ),
-            params,
+            {
+                **source_refs,
+                **destination_refs,
+                "amount": amount,
+                "confidence": confidence,
+                "match_method": match_method,
+            },
         )
 
-    return True
-
-
-def _is_broker_match(
-    source: dict,
-    destination: dict,
-) -> bool:
-    """
-    Check whether a candidate involves a broker transaction.
-
-    Args:
-        source: Source endpoint.
-        destination: Destination endpoint.
-
-    Returns:
-        True when at least one endpoint is a broker transaction.
-    """
-    return (
-        source["endpoint_type"] == "broker"
-        or destination["endpoint_type"] == "broker"
-    )
+    return result.rowcount > 0
 
 
 def find_transfer_candidates() -> int:
     """
-    Find transfers between all owned accounts and store new candidates.
+    Find transfers between cash and broker accounts.
 
-    Cash-account transfers may use owned-account identifiers. Broker
-    transfers are matched using amount, date, direction, and uniqueness.
+    Cash transactions and broker deposit/withdrawal rows can both be sources or
+    destinations. Strong identifier matches are preferred. Otherwise a unique
+    amount/date match within five days becomes a pending transfer candidate.
 
     Returns:
         Number of newly created transfer candidates.
+
+    Raises:
+        RuntimeError: If the transfer table has not yet been extended for
+            broker transaction references.
     """
-    transactions = _load_transfer_endpoints()
+    if not _transfer_columns_available():
+        raise RuntimeError(
+            "The transfers table does not contain broker transaction reference "
+            "columns. Apply the broker-transfer migration before using this matcher."
+        )
+
+    transactions = _load_transactions()
 
     outgoing = [
         transaction
         for transaction in transactions
-        if transaction["amount"] < 0
+        if float(transaction["amount"]) < 0
     ]
-
     incoming = [
         transaction
         for transaction in transactions
-        if transaction["amount"] > 0
+        if float(transaction["amount"]) > 0
     ]
 
     created = 0
 
     for source in outgoing:
         source_date = _to_date(source["date"])
-
         candidates = []
 
         for destination in incoming:
@@ -436,16 +327,14 @@ def find_transfer_candidates() -> int:
                 continue
 
             amount_difference = abs(
-                abs(source["amount"]) - destination["amount"]
+                abs(float(source["amount"]))
+                - float(destination["amount"])
             )
 
             if amount_difference > AMOUNT_TOLERANCE:
                 continue
 
-            destination_date = _to_date(
-                destination["date"]
-            )
-
+            destination_date = _to_date(destination["date"])
             date_difference = abs(
                 (destination_date - source_date).days
             )
@@ -467,59 +356,49 @@ def find_transfer_candidates() -> int:
 
         for destination, date_difference in candidates:
             match = _identifier_match(
-                source,
-                destination,
+                source=source,
+                destination=destination,
             )
 
-            if match is None:
-                continue
-
-            confidence, match_method = match
-
-            identifier_matches.append(
-                (
-                    destination,
-                    confidence,
-                    match_method,
+            if match is not None:
+                confidence, match_method = match
+                identifier_matches.append(
+                    (
+                        destination,
+                        confidence,
+                        match_method,
+                    )
                 )
-            )
 
         if identifier_matches:
-            for (
-                destination,
-                confidence,
-                match_method,
-            ) in identifier_matches:
-                created += _store_transfer(
+            for destination, confidence, match_method in identifier_matches:
+                created += int(
+                    _store_transfer(
+                        source=source,
+                        destination=destination,
+                        amount=abs(float(source["amount"])),
+                        confidence=confidence,
+                        match_method=match_method,
+                    )
+                )
+
+            continue
+
+        if len(candidates) == 1:
+            destination, date_difference = candidates[0]
+            confidence, match_method = _date_confidence(
+                date_difference
+            )
+
+            created += int(
+                _store_transfer(
                     source=source,
                     destination=destination,
-                    amount=abs(source["amount"]),
+                    amount=abs(float(source["amount"])),
                     confidence=confidence,
                     match_method=match_method,
                 )
-
-            continue
-
-        if len(candidates) != 1:
-            continue
-
-        destination, date_difference = candidates[0]
-
-        confidence, match_method = _date_confidence(
-            date_difference=date_difference,
-            broker_match=_is_broker_match(
-                source,
-                destination,
-            ),
-        )
-
-        created += _store_transfer(
-            source=source,
-            destination=destination,
-            amount=abs(source["amount"]),
-            confidence=confidence,
-            match_method=match_method,
-        )
+            )
 
     return created
 
@@ -528,16 +407,7 @@ def set_transfer_status(
     transfer_id: int,
     status: str,
 ) -> None:
-    """
-    Update the review status of a transfer candidate.
-
-    Args:
-        transfer_id: Database ID of the transfer.
-        status: New status: pending, confirmed, or rejected.
-
-    Raises:
-        ValueError: If the supplied status is invalid.
-    """
+    """Update the review status of a transfer candidate."""
     valid_statuses = {
         "pending",
         "confirmed",

@@ -199,7 +199,10 @@ def load_ticker_review_queue() -> pd.DataFrame:
             ON instruments.id = instrument_metadata.instrument_id
         LEFT JOIN security_prices
             ON instruments.id = security_prices.instrument_id
-           AND security_prices.source = 'yahoo'
+           AND security_prices.source = COALESCE(
+               instruments.price_provider,
+               'yahoo'
+           )
         WHERE ticker_reviews.status = 'pending'
         GROUP BY
             ticker_reviews.id,
@@ -476,8 +479,10 @@ def ensure_failed_metadata_reviews() -> int:
     """
     Add review items for failed Yahoo metadata rows.
 
+    Only instruments currently using Yahoo require Yahoo metadata review.
+
     Returns:
-        Number of failed metadata rows encountered.
+        Number of failed Yahoo metadata rows encountered.
     """
     with engine.connect() as connection:
         rows = connection.execute(
@@ -493,6 +498,10 @@ def ensure_failed_metadata_reviews() -> int:
                 JOIN instrument_metadata
                     ON instruments.id = instrument_metadata.instrument_id
                 WHERE instrument_metadata.metadata_status = 'failed'
+                  AND COALESCE(
+                      instruments.price_provider,
+                      'yahoo'
+                  ) = 'yahoo'
                 """
             )
         ).mappings().all()
@@ -519,10 +528,10 @@ def ensure_failed_metadata_reviews() -> int:
 
 def ensure_missing_price_reviews() -> int:
     """
-    Add review items when a mapped instrument has no Yahoo price cache.
+    Add review items when a mapped instrument has no configured-provider price.
 
     Returns:
-        Number of instruments without Yahoo prices.
+        Number of instruments without prices from their configured provider.
     """
     with engine.connect() as connection:
         rows = connection.execute(
@@ -530,48 +539,142 @@ def ensure_missing_price_reviews() -> int:
                 """
                 SELECT
                     instruments.id,
+                    instruments.isin,
                     instruments.ticker,
                     instruments.exchange,
-                    instruments.price_lookup_key
+                    instruments.price_lookup_key,
+                    COALESCE(
+                        instruments.price_provider,
+                        'yahoo'
+                    ) AS price_provider
                 FROM instruments
                 LEFT JOIN security_prices
                     ON instruments.id = security_prices.instrument_id
-                   AND security_prices.source = 'yahoo'
-                WHERE instruments.mapping_status IN ('auto_resolved', 'confirmed')
+                   AND security_prices.source = COALESCE(
+                       instruments.price_provider,
+                       'yahoo'
+                   )
+                WHERE instruments.mapping_status IN (
+                    'auto_resolved',
+                    'confirmed'
+                )
                 GROUP BY
                     instruments.id,
+                    instruments.isin,
                     instruments.ticker,
                     instruments.exchange,
-                    instruments.price_lookup_key
+                    instruments.price_lookup_key,
+                    instruments.price_provider
                 HAVING COUNT(security_prices.id) = 0
                 """
             )
         ).mappings().all()
 
     for row in rows:
-        attempted_symbol = build_current_yahoo_symbol(
-            ticker=row["ticker"],
-            exchange=row["exchange"],
-            price_lookup_key=row["price_lookup_key"],
-        )
+        provider = str(row["price_provider"]).lower()
+
+        if provider == "yahoo":
+            attempted_symbol = build_current_yahoo_symbol(
+                ticker=row["ticker"],
+                exchange=row["exchange"],
+                price_lookup_key=row["price_lookup_key"],
+            )
+        else:
+            attempted_symbol = (
+                row["price_lookup_key"]
+                or row["isin"]
+            )
 
         record_ticker_review(
             instrument_id=int(row["id"]),
             issue_type="price",
             attempted_symbol=attempted_symbol,
-            error_message="No Yahoo price data has been cached for this instrument.",
+            error_message=(
+                f"No {provider} price data has been cached for this instrument."
+            ),
         )
 
     return len(rows)
 
 
-def refresh_ticker_review_queue() -> int:
+def resolve_obsolete_provider_reviews() -> int:
     """
-    Refresh automatically detectable ticker review items.
+    Resolve pending reviews that no longer apply to the configured provider.
+
+    Mapping reviews are closed once an instrument is resolved. Price reviews
+    are closed once the configured provider has cached data. Yahoo metadata
+    reviews are closed when an instrument no longer uses Yahoo.
 
     Returns:
-        Total number of detected issues.
+        Number of review rows resolved.
     """
+    with engine.begin() as connection:
+        result = connection.execute(
+            text(
+                """
+                UPDATE ticker_reviews
+                SET
+                    status = 'resolved',
+                    updated_at = CURRENT_TIMESTAMP,
+                    resolved_at = CURRENT_TIMESTAMP
+                WHERE status = 'pending'
+                  AND (
+                      (
+                          issue_type = 'mapping'
+                          AND instrument_id IN (
+                              SELECT id
+                              FROM instruments
+                              WHERE mapping_status IN (
+                                  'auto_resolved',
+                                  'confirmed'
+                              )
+                          )
+                      )
+                      OR (
+                          issue_type = 'price'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM instruments
+                              JOIN security_prices
+                                  ON instruments.id = security_prices.instrument_id
+                                 AND security_prices.source = COALESCE(
+                                     instruments.price_provider,
+                                     'yahoo'
+                                 )
+                              WHERE instruments.id = ticker_reviews.instrument_id
+                          )
+                      )
+                      OR (
+                          issue_type = 'metadata'
+                          AND instrument_id IN (
+                              SELECT id
+                              FROM instruments
+                              WHERE COALESCE(
+                                  price_provider,
+                                  'yahoo'
+                              ) <> 'yahoo'
+                          )
+                      )
+                  )
+                """
+            )
+        )
+
+    return int(result.rowcount or 0)
+
+
+def refresh_ticker_review_queue() -> int:
+    """
+    Refresh automatically detectable market-data review items.
+
+    Obsolete reviews are resolved before current mapping, metadata, and price
+    issues are detected.
+
+    Returns:
+        Total number of currently detected issues.
+    """
+    resolve_obsolete_provider_reviews()
+
     mapping_count = ensure_unresolved_mapping_reviews()
     metadata_count = ensure_failed_metadata_reviews()
     price_count = ensure_missing_price_reviews()

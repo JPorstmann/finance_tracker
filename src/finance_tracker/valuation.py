@@ -43,34 +43,29 @@ def _load_first_broker_transaction_date(
 def _load_latest_cached_price(
     instrument_id: int,
 ) -> dict | None:
-    """
-    Load the latest cached Yahoo price for an instrument.
-
-    Args:
-        instrument_id: Database instrument ID.
-
-    Returns:
-        Latest cached Yahoo price or None.
-    """
+    """Load the latest cached price from the configured provider."""
     with engine.connect() as connection:
         row = connection.execute(
             text(
                 """
                 SELECT
-                    price_date,
-                    price,
-                    currency,
-                    source
+                    security_prices.price_date,
+                    security_prices.price,
+                    security_prices.currency,
+                    security_prices.source
                 FROM security_prices
-                WHERE instrument_id = :instrument_id
-                  AND source = 'yahoo'
-                ORDER BY price_date DESC
+                JOIN instruments
+                    ON instruments.id = security_prices.instrument_id
+                WHERE security_prices.instrument_id = :instrument_id
+                  AND security_prices.source = COALESCE(
+                      instruments.price_provider,
+                      'yahoo'
+                  )
+                ORDER BY security_prices.price_date DESC
                 LIMIT 1
                 """
             ),
-            {
-                "instrument_id": instrument_id,
-            },
+            {"instrument_id": instrument_id},
         ).mappings().first()
 
     if row is None:
@@ -91,7 +86,7 @@ def value_broker_account(
     Value the current holdings of a broker account.
 
     Current holdings are reconstructed from broker transactions and valued
-    using the latest cached Yahoo prices.
+    using the latest cached prices from each instrument's configured provider.
 
     Args:
         account_id: Broker account database ID.
@@ -124,7 +119,7 @@ def value_broker_account(
 
         if price is None:
             raise RuntimeError(
-                f"No cached Yahoo price available for {holding.name} "
+                f"No cached market price available for {holding.name} "
                 f"({holding.isin})."
             )
 
@@ -287,7 +282,20 @@ def value_broker_account_at_date(
     position_count = len(holdings)
 
     if valued_positions == 0:
-        return None
+        if snapshot_anchor is None:
+            return None
+
+        return {
+            "date": valuation_date,
+            "market_value": official_securities_value,
+            "position_count": position_count,
+            "valued_positions": 0,
+            "missing_prices": position_count,
+            "incomplete_histories": incomplete_histories,
+            "complete": False,
+            "source": "official_snapshot_fallback",
+            "anchor_date": snapshot_date,
+        }
 
     complete = (
         missing_prices == 0

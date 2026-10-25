@@ -1,14 +1,21 @@
-from datetime import date, timedelta
+from datetime import date
 
 from sqlalchemy import text
 
 from finance_tracker.db import engine
+from finance_tracker.market_data.deka import (
+    fetch_price_table as fetch_deka_price_table,
+    lookup_price as lookup_deka_price,
+)
 from finance_tracker.market_data.metadata import (
     fetch_yahoo_metadata,
     metadata_refresh_required,
     upsert_instrument_metadata,
 )
-from finance_tracker.market_data.price_cache import cache_price_history
+from finance_tracker.market_data.price_cache import (
+    cache_price_history,
+    upsert_cached_price,
+)
 from finance_tracker.market_data.ticker_review import (
     record_ticker_review,
     resolve_ticker_review,
@@ -17,7 +24,6 @@ from finance_tracker.market_data.yahoo import build_yahoo_symbol
 
 
 DEFAULT_PRICE_START_DATE = date(2022, 1, 1)
-MAX_PRICE_AGE_DAYS = 7
 
 
 def _build_attempted_symbol(
@@ -25,17 +31,7 @@ def _build_attempted_symbol(
     exchange: str | None,
     price_lookup_key: str | None,
 ) -> str | None:
-    """
-    Build the Yahoo symbol used for a market-data request.
-
-    Args:
-        ticker: Instrument ticker.
-        exchange: OpenFIGI exchange code.
-        price_lookup_key: Explicit Yahoo symbol override.
-
-    Returns:
-        Yahoo symbol or None if no symbol can be constructed.
-    """
+    """Build the Yahoo symbol used for a market-data request."""
     try:
         return build_yahoo_symbol(
             ticker=ticker,
@@ -46,64 +42,148 @@ def _build_attempted_symbol(
         return None
 
 
-def _load_cached_price_state(
+def _count_cached_prices(
     instrument_id: int,
-) -> tuple[int, date | None]:
-    """
-    Load Yahoo price-cache count and newest cached date.
-
-    Args:
-        instrument_id: Instrument database ID.
-
-    Returns:
-        Cached row count and latest cached price date.
-    """
+    source: str,
+) -> int:
+    """Count cached prices for one instrument and provider."""
     with engine.connect() as connection:
-        row = connection.execute(
+        return int(
+            connection.execute(
+                text(
+                    """
+                    SELECT COUNT(*)
+                    FROM security_prices
+                    WHERE instrument_id = :instrument_id
+                      AND source = :source
+                    """
+                ),
+                {
+                    "instrument_id": instrument_id,
+                    "source": source,
+                },
+            ).scalar_one()
+        )
+
+
+def _load_deka_table():
+    """Load Deka prices without making a provider outage fatal."""
+    try:
+        return fetch_deka_price_table()
+    except RuntimeError:
+        return None
+
+
+def _switch_to_deka(
+    instrument: dict,
+    deka_price: dict,
+) -> None:
+    """Switch an instrument to the Deka price provider."""
+    with engine.begin() as connection:
+        connection.execute(
             text(
                 """
-                SELECT
-                    COUNT(*) AS price_count,
-                    MAX(price_date) AS latest_price_date
-                FROM security_prices
-                WHERE instrument_id = :instrument_id
-                  AND source = 'yahoo'
+                UPDATE instruments
+                SET
+                    currency = COALESCE(:currency, currency),
+                    price_provider = 'deka',
+                    price_lookup_key = :isin,
+                    mapping_status = 'confirmed'
+                WHERE id = :instrument_id
                 """
             ),
-            {"instrument_id": instrument_id},
-        ).mappings().one()
+            {
+                "instrument_id": int(instrument["id"]),
+                "isin": instrument["isin"],
+                "currency": deka_price["currency"],
+            },
+        )
 
-    latest = row["latest_price_date"]
+        upsert_cached_price(
+            connection=connection,
+            instrument_id=int(instrument["id"]),
+            price_date=deka_price["date"],
+            price=deka_price["price"],
+            currency=deka_price["currency"],
+            source="deka",
+        )
 
-    return (
-        int(row["price_count"]),
-        date.fromisoformat(str(latest)) if latest is not None else None,
+    resolve_ticker_review(
+        instrument_id=int(instrument["id"]),
+        issue_type="mapping",
+    )
+    resolve_ticker_review(
+        instrument_id=int(instrument["id"]),
+        issue_type="price",
     )
 
 
-def _price_cache_is_current(
-    latest_price_date: date | None,
-    requested_end_date: date,
-) -> bool:
-    """
-    Check whether cached Yahoo data is recent enough.
+def _cache_deka_price(
+    instrument: dict,
+    deka_table,
+) -> int:
+    """Cache the current Deka Rücknahmepreis for one instrument."""
+    if deka_table is None:
+        record_ticker_review(
+            instrument_id=int(instrument["id"]),
+            issue_type="price",
+            attempted_symbol=instrument["isin"],
+            error_message="Deka price service is currently unavailable.",
+        )
+        return 0
 
-    A seven-day tolerance avoids false failures around weekends and market
-    holidays while still surfacing stale or broken symbols.
+    result = lookup_deka_price(
+        price_table=deka_table,
+        isin=instrument["price_lookup_key"] or instrument["isin"],
+    )
 
-    Args:
-        latest_price_date: Newest cached Yahoo price date.
-        requested_end_date: Requested sync end date.
+    if result is None:
+        record_ticker_review(
+            instrument_id=int(instrument["id"]),
+            issue_type="price",
+            attempted_symbol=instrument["isin"],
+            error_message="ISIN is not present in the current Deka price list.",
+        )
+        return 0
 
-    Returns:
-        True if the cache is sufficiently current.
-    """
-    if latest_price_date is None:
-        return False
+    with engine.begin() as connection:
+        upsert_cached_price(
+            connection=connection,
+            instrument_id=int(instrument["id"]),
+            price_date=result["date"],
+            price=result["price"],
+            currency=result["currency"],
+            source="deka",
+        )
 
-    threshold = requested_end_date - timedelta(days=MAX_PRICE_AGE_DAYS)
+    resolve_ticker_review(
+        instrument_id=int(instrument["id"]),
+        issue_type="price",
+    )
+    return 1
 
-    return latest_price_date >= threshold
+
+def _try_deka_fallback(
+    instrument: dict,
+    deka_table,
+) -> int:
+    """Try an exact-ISIN Deka fallback after a Yahoo price failure."""
+    if deka_table is None:
+        return 0
+
+    result = lookup_deka_price(
+        price_table=deka_table,
+        isin=instrument["isin"],
+    )
+
+    if result is None:
+        return 0
+
+    _switch_to_deka(
+        instrument=instrument,
+        deka_price=result,
+    )
+    return 1
 
 
 def sync_market_prices(
@@ -111,16 +191,10 @@ def sync_market_prices(
     end_date: date | None = None,
 ) -> int:
     """
-    Cache Yahoo price history for all resolved instruments.
+    Cache market prices using each instrument's configured provider.
 
-    Failed, empty, or stale Yahoo lookups are added to the ticker review queue.
-
-    Args:
-        start_date: Earliest requested Yahoo price date.
-        end_date: Latest requested Yahoo price date.
-
-    Returns:
-        Number of newly cached price rows.
+    Yahoo retains historical caching. Deka caches the latest official
+    Rücknahmepreis. Failed Yahoo lookups try an exact-ISIN Deka fallback.
     """
     end_date = end_date or date.today()
 
@@ -128,33 +202,75 @@ def sync_market_prices(
         """
         SELECT
             id,
+            isin,
+            name,
             ticker,
             exchange,
             currency,
+            price_provider,
             price_lookup_key
         FROM instruments
         WHERE mapping_status IN (
             'auto_resolved',
             'confirmed'
         )
-          AND (
-              price_lookup_key IS NOT NULL
-              OR (
-                  ticker IS NOT NULL
-                  AND exchange IS NOT NULL
-              )
-          )
         ORDER BY id
         """
     )
 
     with engine.connect() as connection:
-        instruments = connection.execute(query).mappings().all()
+        instruments = [
+            dict(row)
+            for row in connection.execute(query).mappings().all()
+        ]
 
+    deka_table = None
+    deka_loaded = False
     cached_rows = 0
 
     for instrument in instruments:
+        provider = str(instrument["price_provider"] or "yahoo").lower()
         instrument_id = int(instrument["id"])
+
+        if provider == "yahoo" and str(instrument["name"] or "").lower().startswith("deka-"):
+            if not deka_loaded:
+                deka_table = _load_deka_table()
+                deka_loaded = True
+
+            if deka_table is not None:
+                deka_price = lookup_deka_price(
+                    price_table=deka_table,
+                    isin=instrument["isin"],
+                )
+
+                if deka_price is not None:
+                    _switch_to_deka(
+                        instrument=instrument,
+                        deka_price=deka_price,
+                    )
+                    cached_rows += 1
+                    continue
+
+        if provider == "deka":
+            if not deka_loaded:
+                deka_table = _load_deka_table()
+                deka_loaded = True
+
+            cached_rows += _cache_deka_price(
+                instrument=instrument,
+                deka_table=deka_table,
+            )
+            continue
+
+        if provider != "yahoo":
+            record_ticker_review(
+                instrument_id=instrument_id,
+                issue_type="price",
+                attempted_symbol=instrument["price_lookup_key"],
+                error_message=f"Unsupported price provider: {provider}",
+            )
+            continue
+
         attempted_symbol = _build_attempted_symbol(
             ticker=instrument["ticker"],
             exchange=instrument["exchange"],
@@ -174,46 +290,38 @@ def sync_market_prices(
                     currency=instrument["currency"] or "EUR",
                 )
         except Exception as exc:
-            record_ticker_review(
-                instrument_id=instrument_id,
-                issue_type="price",
-                attempted_symbol=attempted_symbol,
-                error_message=str(exc),
-            )
-            continue
+            fetched_rows = 0
+            yahoo_error = str(exc)
+        else:
+            yahoo_error = "Yahoo returned no usable price history."
 
         cached_rows += fetched_rows
-        cached_count, latest_price_date = _load_cached_price_state(
-            instrument_id
+
+        if _count_cached_prices(instrument_id, "yahoo") > 0:
+            resolve_ticker_review(
+                instrument_id=instrument_id,
+                issue_type="price",
+            )
+            continue
+
+        if not deka_loaded:
+            deka_table = _load_deka_table()
+            deka_loaded = True
+
+        fallback_rows = _try_deka_fallback(
+            instrument=instrument,
+            deka_table=deka_table,
         )
+        cached_rows += fallback_rows
 
-        if cached_count == 0:
-            record_ticker_review(
-                instrument_id=instrument_id,
-                issue_type="price",
-                attempted_symbol=attempted_symbol,
-                error_message="Yahoo returned no usable price history.",
-            )
+        if fallback_rows:
             continue
 
-        if not _price_cache_is_current(
-            latest_price_date=latest_price_date,
-            requested_end_date=end_date,
-        ):
-            record_ticker_review(
-                instrument_id=instrument_id,
-                issue_type="price",
-                attempted_symbol=attempted_symbol,
-                error_message=(
-                    "Yahoo price cache is stale. Latest cached price: "
-                    f"{latest_price_date}."
-                ),
-            )
-            continue
-
-        resolve_ticker_review(
+        record_ticker_review(
             instrument_id=instrument_id,
             issue_type="price",
+            attempted_symbol=attempted_symbol,
+            error_message=yahoo_error,
         )
 
     return cached_rows
@@ -221,12 +329,10 @@ def sync_market_prices(
 
 def sync_instrument_metadata() -> int:
     """
-    Refresh stale or missing Yahoo metadata for resolved instruments.
+    Refresh Yahoo metadata for instruments using the Yahoo provider.
 
-    Failed Yahoo metadata lookups are added to the ticker review queue.
-
-    Returns:
-        Number of metadata records refreshed.
+    Deka-priced instruments are skipped because Yahoo metadata is not required
+    for their valuation.
     """
     query = text(
         """
@@ -241,6 +347,7 @@ def sync_instrument_metadata() -> int:
             'auto_resolved',
             'confirmed'
         )
+          AND COALESCE(price_provider, 'yahoo') = 'yahoo'
           AND (
               price_lookup_key IS NOT NULL
               OR (
@@ -267,10 +374,6 @@ def sync_instrument_metadata() -> int:
             )
 
         if not refresh_required:
-            resolve_ticker_review(
-                instrument_id=instrument_id,
-                issue_type="metadata",
-            )
             continue
 
         attempted_symbol = _build_attempted_symbol(

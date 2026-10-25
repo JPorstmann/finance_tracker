@@ -13,23 +13,15 @@ from finance_tracker.market_data.yahoo import (
 PRICE_SOURCE = "yahoo"
 
 
-def _upsert_price(
+def upsert_cached_price(
     connection: Connection,
     instrument_id: int,
     price_date: date,
     price: float,
     currency: str,
+    source: str,
 ) -> None:
-    """
-    Insert or update one cached security price.
-
-    Args:
-        connection: Active database connection.
-        instrument_id: Database instrument ID.
-        price_date: Actual market price date.
-        price: Closing price.
-        currency: Price currency.
-    """
+    """Insert or update one cached security price."""
     connection.execute(
         text(
             """
@@ -63,8 +55,26 @@ def _upsert_price(
             "price_date": price_date.isoformat(),
             "price": price,
             "currency": currency,
-            "source": PRICE_SOURCE,
+            "source": source,
         },
+    )
+
+
+def _upsert_price(
+    connection: Connection,
+    instrument_id: int,
+    price_date: date,
+    price: float,
+    currency: str,
+) -> None:
+    """Cache one Yahoo price."""
+    upsert_cached_price(
+        connection=connection,
+        instrument_id=instrument_id,
+        price_date=price_date,
+        price=price,
+        currency=currency,
+        source=PRICE_SOURCE,
     )
 
 
@@ -363,24 +373,36 @@ def cache_price_for_date(
         "source": PRICE_SOURCE,
     }
 
+def _load_configured_price_source(
+    connection: Connection,
+    instrument_id: int,
+) -> str:
+    """Load the configured price provider for an instrument."""
+    source = connection.execute(
+        text(
+            """
+            SELECT price_provider
+            FROM instruments
+            WHERE id = :instrument_id
+            """
+        ),
+        {"instrument_id": instrument_id},
+    ).scalar_one_or_none()
+
+    return str(source or PRICE_SOURCE)
+
+
 def load_cached_price_on_or_after(
     connection: Connection,
     instrument_id: int,
     target_date: date,
 ) -> dict | None:
-    """
-    Load the first cached price on or after a requested date.
+    """Load the first configured-provider price on or after a requested date."""
+    source = _load_configured_price_source(
+        connection=connection,
+        instrument_id=instrument_id,
+    )
 
-    If no later price exists, the latest cached price is returned.
-
-    Args:
-        connection: Active database connection.
-        instrument_id: Database instrument ID.
-        target_date: Requested valuation date.
-
-    Returns:
-        Cached price row or None if no price exists.
-    """
     price = connection.execute(
         text(
             """
@@ -399,7 +421,7 @@ def load_cached_price_on_or_after(
         ),
         {
             "instrument_id": instrument_id,
-            "source": PRICE_SOURCE,
+            "source": source,
             "target_date": target_date.isoformat(),
         },
     ).mappings().first()
@@ -422,7 +444,7 @@ def load_cached_price_on_or_after(
             ),
             {
                 "instrument_id": instrument_id,
-                "source": PRICE_SOURCE,
+                "source": source,
             },
         ).mappings().first()
 
@@ -442,17 +464,12 @@ def load_cached_price_on_or_before(
     instrument_id: int,
     target_date: date,
 ) -> dict | None:
-    """
-    Load the latest cached price on or before a requested date.
+    """Load the latest configured-provider price on or before a requested date."""
+    source = _load_configured_price_source(
+        connection=connection,
+        instrument_id=instrument_id,
+    )
 
-    Args:
-        connection: Active database connection.
-        instrument_id: Database instrument ID.
-        target_date: Requested valuation date.
-
-    Returns:
-        Cached price row or None if no suitable price exists.
-    """
     price = connection.execute(
         text(
             """
@@ -471,7 +488,7 @@ def load_cached_price_on_or_before(
         ),
         {
             "instrument_id": instrument_id,
-            "source": PRICE_SOURCE,
+            "source": source,
             "target_date": target_date.isoformat(),
         },
     ).mappings().first()
@@ -493,18 +510,12 @@ def load_cached_price_history(
     start_date: date | None = None,
     end_date: date | None = None,
 ) -> pd.DataFrame:
-    """
-    Load cached historical prices for an instrument.
+    """Load configured-provider cached prices for an instrument."""
+    source = _load_configured_price_source(
+        connection=connection,
+        instrument_id=instrument_id,
+    )
 
-    Args:
-        connection: Active database connection.
-        instrument_id: Database instrument ID.
-        start_date: Optional inclusive start date.
-        end_date: Optional inclusive end date.
-
-    Returns:
-        Cached security prices.
-    """
     query = """
         SELECT
             price_date,
@@ -518,7 +529,7 @@ def load_cached_price_history(
 
     params = {
         "instrument_id": instrument_id,
-        "source": PRICE_SOURCE,
+        "source": source,
     }
 
     if start_date is not None:

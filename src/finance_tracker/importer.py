@@ -7,7 +7,8 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
 from finance_tracker.db import engine
-from finance_tracker.extractors import dkb, dkb_credit_card, scalable, sparkasse, scalable_quarterly
+from finance_tracker.extractors import (
+    deka_quarterly, dkb, dkb_credit_card, scalable, scalable_quarterly, sparkasse, scalable_tagesgeld)
 from finance_tracker.extractors.scalable_quarterly import QuarterlyStatementResult
 from finance_tracker.instruments import get_or_create_instrument
 from finance_tracker.import_errors import record_import_error, resolve_import_error
@@ -23,6 +24,8 @@ EXTRACTORS: dict[str, Extractor] = {
     "dkb_credit_card": dkb_credit_card.extract_data,
     "scalable": scalable.extract_data,
     "scalable_quarterly": scalable_quarterly.extract_data,
+    "deka_quarterly": deka_quarterly.extract_data,
+    "scalable_tagesgeld": scalable_tagesgeld.extract_data,
 }
 
 
@@ -622,6 +625,14 @@ def _insert_quarterly_statement(connection: Connection,
                 "fee": _value_or_none(row.fee),
                 "currency": row.currency,
             },
+        )
+
+    if not result.transactions.empty:
+        _insert_broker_transactions(
+            connection=connection,
+            account_id=account_id,
+            source_file_id=source_file_id,
+            transaction_df=result.transactions,
         )
 
     for row in result.performance.itertuples(index=False):

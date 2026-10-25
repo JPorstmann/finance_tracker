@@ -146,10 +146,20 @@ def _load_combined_holdings(
         )
     )
 
+    grouped["quantity"] = pd.to_numeric(
+        grouped["quantity"],
+        errors="coerce",
+    )
+
+    grouped["market_value"] = pd.to_numeric(
+        grouped["market_value"],
+        errors="coerce",
+    )
+
     grouped = grouped[
         grouped["market_value"].notna()
         & (grouped["market_value"] > 0)
-    ].copy()
+        ].copy()
 
     return grouped.sort_values(
         "market_value",
@@ -343,30 +353,73 @@ def _render_income_and_top_holdings(
         st.subheader("Income / Costs")
 
         if income_history.empty:
-            st.info("No income, fee, or tax transactions exist in the selected date range.")
+            st.info(
+                "No income, fee, or tax transactions exist in the selected date range."
+            )
         else:
             figure = create_broker_income_cost_chart(
                 income_df=income_history,
                 decimal_comma=decimal_comma,
             )
-            st.plotly_chart(figure, width="stretch")
+            st.plotly_chart(
+                figure,
+                width="stretch",
+            )
 
     with holdings_col:
         st.subheader("Top Holdings")
 
         if holdings.empty:
-            st.info("No valued broker holdings are available.")
+            st.info(
+                "No valued broker holdings are available."
+            )
         else:
-            total_value = float(holdings["market_value"].sum())
-            top = holdings.nlargest(5, "market_value").copy()
-            top["allocation"] = top["market_value"] / total_value * 100
+            valid_holdings = holdings.copy()
+
+            valid_holdings["market_value"] = pd.to_numeric(
+                valid_holdings["market_value"],
+                errors="coerce",
+            )
+
+            valid_holdings = valid_holdings[
+                valid_holdings["market_value"].notna()
+                & (valid_holdings["market_value"] > 0)
+            ].copy()
+
+            if valid_holdings.empty:
+                st.info(
+                    "No valued broker holdings are available."
+                )
+                return
+
+            total_value = float(
+                valid_holdings["market_value"].sum()
+            )
+
+            top = valid_holdings.nlargest(
+                5,
+                "market_value",
+            ).copy()
+
+            top["allocation"] = (
+                top["market_value"]
+                / total_value
+                * 100
+            )
 
             figure = create_broker_top_holdings(
                 holdings_df=top,
                 decimal_comma=decimal_comma,
             )
-            figure.update_layout(height=320)
-            st.plotly_chart(figure, width="stretch")
+
+            figure.update_layout(
+                height=320,
+            )
+
+            st.plotly_chart(
+                figure,
+                width="stretch",
+            )
 
 
 def _render_account_breakdown(

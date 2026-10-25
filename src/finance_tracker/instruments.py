@@ -89,12 +89,12 @@ def update_instrument_mapping(
     connection: Connection,
     instrument_id: int,
     figi: str | None,
-    ticker: str,
+    ticker: str | None,
     exchange: str | None,
     mic_code: str | None,
     currency: str | None,
     price_provider: str,
-    price_lookup_key: str,
+    price_lookup_key: str | None,
     mapping_status: str,
 ) -> None:
     """

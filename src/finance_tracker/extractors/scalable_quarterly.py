@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
@@ -53,6 +53,7 @@ class QuarterlyStatementResult:
     cashflows: pd.DataFrame
     trades: pd.DataFrame
     performance: pd.DataFrame
+    transactions: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def _clean_cell(value: str | None) -> str:

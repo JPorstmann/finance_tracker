@@ -5,7 +5,8 @@ from finance_tracker.instruments import (
     load_unresolved_instruments,
     update_instrument_mapping,
 )
-from finance_tracker.market_data.openfigi import resolve_isins
+from finance_tracker.market_data.deka import resolve_isins as resolve_deka_isins
+from finance_tracker.market_data.openfigi import resolve_isins as resolve_openfigi_isins
 
 
 def _record_mapping_review(
@@ -13,14 +14,7 @@ def _record_mapping_review(
     instrument_id: int,
     message: str,
 ) -> None:
-    """
-    Create or refresh a mapping review using the active transaction.
-
-    Args:
-        connection: Active database connection.
-        instrument_id: Instrument database ID.
-        message: Mapping failure explanation.
-    """
+    """Create or refresh a mapping review using the active transaction."""
     connection.execute(
         text(
             """
@@ -62,13 +56,7 @@ def _resolve_mapping_review(
     connection: Connection,
     instrument_id: int,
 ) -> None:
-    """
-    Resolve an existing mapping review using the active transaction.
-
-    Args:
-        connection: Active database connection.
-        instrument_id: Instrument database ID.
-    """
+    """Resolve an existing mapping review using the active transaction."""
     connection.execute(
         text(
             """
@@ -86,49 +74,101 @@ def _resolve_mapping_review(
     )
 
 
+def _apply_deka_mapping(
+    connection: Connection,
+    instrument: dict,
+    deka_match: dict,
+) -> None:
+    """Configure one exact-ISIN Deka mapping."""
+    update_instrument_mapping(
+        connection=connection,
+        instrument_id=int(instrument["id"]),
+        figi=None,
+        ticker=None,
+        exchange=None,
+        mic_code=None,
+        currency=deka_match["currency"],
+        price_provider="deka",
+        price_lookup_key=instrument["isin"],
+        mapping_status="confirmed",
+    )
+
+    _resolve_mapping_review(
+        connection=connection,
+        instrument_id=int(instrument["id"]),
+    )
+
+
 def resolve_unmapped_instruments(
     connection: Connection,
 ) -> int:
     """
-    Resolve unresolved instruments using OpenFIGI.
+    Resolve unresolved instruments using Deka and OpenFIGI.
 
-    Ambiguous or incomplete OpenFIGI results are added directly to the ticker
-    review queue. Yahoo-specific symbol exceptions are no longer hard-coded;
-    they are stored persistently as price_lookup_key overrides after review.
-
-    Args:
-        connection: Active database connection.
-
-    Returns:
-        Number of instruments successfully resolved.
+    Deka-branded funds are first checked against Deka's official price list by
+    exact ISIN. Remaining instruments use OpenFIGI/Yahoo, with Deka retained as
+    a fallback when OpenFIGI cannot provide a usable mapping.
     """
-    instruments = load_unresolved_instruments(connection)
+    instruments = [
+        dict(instrument)
+        for instrument in load_unresolved_instruments(connection)
+    ]
 
     if not instruments:
         return 0
 
-    isins = [
-        instrument["isin"]
+    resolved_count = 0
+    deka_named = [
+        instrument
         for instrument in instruments
+        if str(instrument["name"] or "").lower().startswith("deka-")
     ]
 
-    resolved = resolve_isins(isins)
-    resolved_count = 0
+    try:
+        deka_matches = resolve_deka_isins(
+            [
+                instrument["isin"]
+                for instrument in deka_named
+            ]
+        ) if deka_named else {}
+    except RuntimeError:
+        deka_matches = {}
+
+    remaining = []
 
     for instrument in instruments:
+        isin = instrument["isin"]
+        deka_match = deka_matches.get(isin)
+
+        if deka_match is not None:
+            _apply_deka_mapping(
+                connection=connection,
+                instrument=instrument,
+                deka_match=deka_match,
+            )
+            resolved_count += 1
+        else:
+            remaining.append(instrument)
+
+    if not remaining:
+        return resolved_count
+
+    openfigi = resolve_openfigi_isins(
+        [
+            instrument["isin"]
+            for instrument in remaining
+        ]
+    )
+
+    deka_fallback = []
+
+    for instrument in remaining:
         instrument_id = int(instrument["id"])
         isin = instrument["isin"]
-        candidates = resolved.get(isin, [])
+        candidates = openfigi.get(isin, [])
 
         if len(candidates) != 1:
-            _record_mapping_review(
-                connection=connection,
-                instrument_id=instrument_id,
-                message=(
-                    "OpenFIGI did not return exactly one unambiguous mapping "
-                    f"for {isin}."
-                ),
-            )
+            deka_fallback.append(instrument)
             continue
 
         candidate = candidates[0]
@@ -137,14 +177,7 @@ def resolve_unmapped_instruments(
         figi = candidate.get("figi")
 
         if ticker is None or exchange is None:
-            _record_mapping_review(
-                connection=connection,
-                instrument_id=instrument_id,
-                message=(
-                    "OpenFIGI returned a candidate without both ticker and "
-                    f"exchange for {isin}."
-                ),
-            )
+            deka_fallback.append(instrument)
             continue
 
         update_instrument_mapping(
@@ -154,7 +187,7 @@ def resolve_unmapped_instruments(
             ticker=ticker,
             exchange=exchange,
             mic_code=None,
-            currency="EUR",
+            currency=instrument["currency"] or "EUR",
             price_provider="yahoo",
             price_lookup_key=None,
             mapping_status="auto_resolved",
@@ -164,7 +197,42 @@ def resolve_unmapped_instruments(
             connection=connection,
             instrument_id=instrument_id,
         )
-
         resolved_count += 1
+
+    if not deka_fallback:
+        return resolved_count
+
+    try:
+        fallback_matches = resolve_deka_isins(
+            [
+                instrument["isin"]
+                for instrument in deka_fallback
+            ]
+        )
+    except RuntimeError:
+        fallback_matches = {}
+
+    for instrument in deka_fallback:
+        instrument_id = int(instrument["id"])
+        isin = instrument["isin"]
+        deka_match = fallback_matches.get(isin)
+
+        if deka_match is not None:
+            _apply_deka_mapping(
+                connection=connection,
+                instrument=instrument,
+                deka_match=deka_match,
+            )
+            resolved_count += 1
+            continue
+
+        _record_mapping_review(
+            connection=connection,
+            instrument_id=instrument_id,
+            message=(
+                "Neither OpenFIGI nor the Deka price list returned a usable "
+                f"mapping for {isin}."
+            ),
+        )
 
     return resolved_count

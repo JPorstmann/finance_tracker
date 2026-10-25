@@ -15,6 +15,66 @@ ASSET_CLASS_LABELS = {
 }
 
 
+def _normalize_asset_class(value: object) -> str:
+    """
+    Normalize a possibly missing asset-class value.
+
+    Args:
+        value: Raw asset-class value.
+
+    Returns:
+        Normalized asset-class key.
+    """
+    if not isinstance(value, str):
+        return "other"
+
+    normalized = value.strip().lower()
+
+    return normalized or "other"
+
+
+def _load_asset_classes_json(value: object) -> dict:
+    """
+    Parse Yahoo asset-class metadata safely.
+
+    Args:
+        value: Raw JSON value from instrument metadata.
+
+    Returns:
+        Parsed metadata dictionary.
+    """
+    if not isinstance(value, (str, bytes, bytearray)) or not value:
+        return {}
+
+    try:
+        parsed = json.loads(value)
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _safe_float(value: object) -> float:
+    """
+    Convert a metadata value to float.
+
+    Args:
+        value: Raw numeric value.
+
+    Returns:
+        Numeric value or zero when unavailable.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if pd.isna(number):
+        return 0.0
+
+    return number
+
+
 def _normalize_instrument_allocation(
     metadata: pd.Series,
 ) -> dict[str, float]:
@@ -27,35 +87,33 @@ def _normalize_instrument_allocation(
     Returns:
         Asset-class weights summing to one.
     """
-    raw = json.loads(
-        metadata.get("asset_classes_json") or "{}"
+    raw = _load_asset_classes_json(
+        metadata.get("asset_classes_json")
     )
-
-    primary_class = (
+    primary_class = _normalize_asset_class(
         metadata.get("primary_asset_class")
-        or "other"
     )
 
     equity = max(
         0.0,
-        float(raw.get("stockPosition", 0.0))
-        + float(raw.get("preferredPosition", 0.0))
-        + float(raw.get("convertiblePosition", 0.0)),
+        _safe_float(raw.get("stockPosition"))
+        + _safe_float(raw.get("preferredPosition"))
+        + _safe_float(raw.get("convertiblePosition")),
     )
 
     bond = max(
         0.0,
-        float(raw.get("bondPosition", 0.0)),
+        _safe_float(raw.get("bondPosition")),
     )
 
     cash = max(
         0.0,
-        float(raw.get("cashPosition", 0.0)),
+        _safe_float(raw.get("cashPosition")),
     )
 
     other = max(
         0.0,
-        float(raw.get("otherPosition", 0.0)),
+        _safe_float(raw.get("otherPosition")),
     )
 
     allocation = {
@@ -92,6 +150,7 @@ def _normalize_instrument_allocation(
 
     return allocation
 
+
 def calculate_asset_allocation(
     holdings: pd.DataFrame,
     metadata: pd.DataFrame,
@@ -109,16 +168,23 @@ def calculate_asset_allocation(
     if holdings.empty:
         return pd.DataFrame()
 
-    merged = holdings.merge(
-        metadata,
-        on="instrument_id",
-        how="left",
-    )
+    if metadata.empty:
+        merged = holdings.copy()
+        merged["asset_classes_json"] = None
+        merged["primary_asset_class"] = "other"
+    else:
+        merged = holdings.merge(
+            metadata,
+            on="instrument_id",
+            how="left",
+        )
 
     values: dict[str, float] = {}
 
     for _, row in merged.iterrows():
-        market_value = float(row["market_value"])
+        market_value = _safe_float(
+            row.get("market_value")
+        )
 
         if market_value <= 0:
             continue
@@ -128,8 +194,12 @@ def calculate_asset_allocation(
         )
 
         for asset_class, weight in allocation.items():
-            values[asset_class] = (
-                values.get(asset_class, 0.0)
+            normalized_class = _normalize_asset_class(
+                asset_class
+            )
+
+            values[normalized_class] = (
+                values.get(normalized_class, 0.0)
                 + market_value * weight
             )
 
