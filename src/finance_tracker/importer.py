@@ -10,6 +10,7 @@ from finance_tracker.db import engine
 from finance_tracker.extractors import dkb, dkb_credit_card, scalable, sparkasse, scalable_quarterly
 from finance_tracker.extractors.scalable_quarterly import QuarterlyStatementResult
 from finance_tracker.instruments import get_or_create_instrument
+from finance_tracker.import_errors import record_import_error, resolve_import_error
 from finance_tracker.paths import resolve_project_path
 
 
@@ -742,6 +743,66 @@ def import_file(path: str | Path, account_id: int, account_type: str, extractor_
 
     return True
 
+
+def safe_import_file(
+    path: str | Path,
+    account_id: int,
+    account_type: str,
+    extractor_name: str,
+) -> bool:
+    """
+    Import one statement without allowing a file-specific failure to stop a scan.
+
+    Errors from hashing, extraction, parsing, normalization, instrument handling,
+    or database inserts are persisted in the import-error queue. The failed
+    statement transaction is rolled back by import_file().
+
+    Args:
+        path: Path to the statement PDF.
+        account_id: Database ID of the account.
+        account_type: Configured account type.
+        extractor_name: Name of the extractor used for the statement.
+
+    Returns:
+        True if the file was newly imported, otherwise False.
+    """
+    path = Path(path)
+
+    try:
+        imported = import_file(
+            path=path,
+            account_id=account_id,
+            account_type=account_type,
+            extractor_name=extractor_name,
+        )
+    except Exception as exc:
+        try:
+            source_hash = file_hash(path)
+        except Exception:
+            source_hash = None
+
+        try:
+            record_import_error(
+                account_id=account_id,
+                filename=path.name,
+                file_path=str(path.resolve()),
+                source_hash=source_hash,
+                extractor_name=extractor_name,
+                error=exc,
+            )
+        except Exception:
+            # Error logging itself must never stop the remaining statement scan.
+            pass
+
+        return False
+
+    resolve_import_error(
+        account_id=account_id,
+        file_path=str(path.resolve()),
+    )
+
+    return imported
+
 def scan_new_files() -> int:
     """
     Scan configured account folders and import new files.
@@ -820,7 +881,7 @@ def _scan_folder(folder: str | Path, account_id: int, account_type: str, extract
     imported_files = 0
 
     for path in sorted(folder_path.glob("*.pdf")):
-        imported = import_file(
+        imported = safe_import_file(
             path=path,
             account_id=account_id,
             account_type=account_type,

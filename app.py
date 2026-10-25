@@ -8,6 +8,7 @@ from finance_tracker.config import sync_accounts
 from finance_tracker.db import engine, init_db
 from finance_tracker.formatter import format_number
 from finance_tracker.importer import scan_new_files
+from finance_tracker.import_errors import count_open_import_errors
 from finance_tracker.plots import create_account_donut, create_transfer_sankey, get_account_colors
 from finance_tracker.queries import (
     load_accounts,
@@ -25,6 +26,7 @@ from finance_tracker.views.broker_overview import render_broker_overview
 from finance_tracker.views.global_overview import render_global_overview
 from finance_tracker.views.transaction_qa import render_broker_transaction_qa
 from finance_tracker.views.ticker_review import render_ticker_review
+from finance_tracker.views.import_errors import render_import_errors
 
 from finance_tracker.market_data.resolver import resolve_unmapped_instruments
 from finance_tracker.market_data.sync import (
@@ -200,6 +202,19 @@ def render_sidebar(accounts: pd.DataFrame) -> tuple[bool, date, date]:
         st.divider()
 
         st.caption("DATA QUALITY")
+
+        import_error_count = count_open_import_errors()
+        import_error_label = (
+            f"Import Errors ({import_error_count})"
+            if import_error_count
+            else "Import Errors"
+        )
+
+        _navigation_button(
+            label=import_error_label,
+            view="import_errors",
+            key="nav_import_errors",
+        )
         _navigation_button(
             label="Transaction QA",
             view="transaction_qa",
@@ -585,6 +600,10 @@ def main() -> None:
             end_date=end_date,
             decimal_comma=decimal_comma,
         )
+        return
+
+    if selected_view == "import_errors":
+        render_import_errors(scan_function=scan_and_match)
         return
 
     if selected_view == "transaction_qa":
