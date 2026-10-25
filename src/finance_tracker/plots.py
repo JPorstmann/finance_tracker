@@ -64,9 +64,9 @@ def _get_donut_layout(account_count: int) -> tuple[list[float], list[float], int
     elif account_count <= 7:
         x_domain = [0.03, 0.52]
     else:
-        x_domain = [0.02, 0.47]
+        x_domain = [0.05, 0.35]
 
-    y_domain = [0.20, 0.94]
+    y_domain = [0.10, 0.94]
     figure_height = max(420, 255 + account_count * 44)
 
     return x_domain, y_domain, figure_height
