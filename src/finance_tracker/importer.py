@@ -841,6 +841,9 @@ def scan_new_files() -> int:
         ).mappings().all()
 
     for account in accounts:
+        if account["extractor"] == "manual":
+            continue
+
         raw_folder = account.get("raw_folder")
 
         if raw_folder:

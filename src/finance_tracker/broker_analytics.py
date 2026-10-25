@@ -8,6 +8,8 @@ from finance_tracker.holdings import reconstruct_holdings
 from finance_tracker.market_data.price_cache import load_cached_price_on_or_before
 from finance_tracker.valuation import (
     build_broker_value_history,
+    load_unreconciled_invested_contributions,
+    reconstruct_broker_holdings_at_date,
     value_broker_account_at_date,
 )
 
@@ -248,6 +250,10 @@ def reconstruct_broker_cash(
         WHERE account_id = :account_id
           AND booking_date {comparison} :anchor_date
           AND booking_date <= :target_date
+          AND (
+              transaction_subtype IS NULL
+              OR transaction_subtype != 'external_flow_only'
+          )
         """
     )
 
@@ -271,6 +277,16 @@ def reconstruct_broker_cash(
         "anchor_date": anchor["anchor_date"],
     }
 
+
+def _load_unreconciled_invested_contributions(
+    account_id: int,
+    valuation_date: date,
+) -> float:
+    """Return retirement contributions still represented by the value bridge."""
+    return load_unreconciled_invested_contributions(
+        account_id=account_id,
+        valuation_date=valuation_date,
+    )
 
 def value_broker_total_at_date(
     account_id: int,
@@ -301,6 +317,14 @@ def value_broker_total_at_date(
 
     securities_value = float(securities["market_value"])
     cash_value = cash["cash_value"]
+
+    unreconciled_contributions = _load_unreconciled_invested_contributions(
+        account_id=account_id,
+        valuation_date=valuation_date,
+    )
+
+    securities_value += unreconciled_contributions
+
     total_value = (
         securities_value + float(cash_value)
         if cash_value is not None
@@ -312,10 +336,15 @@ def value_broker_total_at_date(
         "securities_value": securities_value,
         "cash_value": cash_value,
         "total_value": total_value,
+        "unreconciled_contributions": unreconciled_contributions,
         "cash_complete": bool(cash["complete"]),
         "cash_source": cash["source"],
         "cash_anchor_date": cash["anchor_date"],
-        "complete": bool(securities["complete"] and cash["complete"]),
+        "complete": bool(
+            securities["complete"]
+            and cash["complete"]
+            and unreconciled_contributions == 0
+        ),
     }
 
 
@@ -358,6 +387,12 @@ def build_broker_total_value_history(
 
         securities_value = float(row["market_value"])
         cash_value = cash["cash_value"]
+        unreconciled_contributions = _load_unreconciled_invested_contributions(
+            account_id=account_id,
+            valuation_date=valuation_date,
+        )
+        securities_value += unreconciled_contributions
+
         total_value = (
             securities_value + float(cash_value)
             if cash_value is not None
@@ -371,9 +406,14 @@ def build_broker_total_value_history(
                 "cash_value": cash_value,
                 "total_value": total_value,
                 "market_value": total_value,
+                "unreconciled_contributions": unreconciled_contributions,
                 "cash_complete": bool(cash["complete"]),
                 "cash_source": cash["source"],
-                "complete": bool(row["complete"] and cash["complete"]),
+                "complete": bool(
+                    row["complete"]
+                    and cash["complete"]
+                    and unreconciled_contributions == 0
+                ),
             }
         )
 
@@ -704,10 +744,9 @@ def load_current_broker_holdings(
     """
     Reconstruct and value broker holdings at a requested date.
 
-    Official snapshot quantities are used as an anchor when available. Later
-    buy and sell quantities are then applied from the monthly transaction
-    ledger. Without a snapshot, transaction-based holdings reconstruction is
-    used.
+    Snapshot quantities are used as the anchor. Estimated retirement
+    contribution purchases are included when a sufficiently recent purchase
+    price is available.
 
     Args:
         account_id: Broker account database ID.
@@ -716,153 +755,39 @@ def load_current_broker_holdings(
     Returns:
         Valued holdings at the requested date.
     """
+    positions = reconstruct_broker_holdings_at_date(
+        account_id=account_id,
+        valuation_date=valuation_date,
+    )
+
+    if positions.empty:
+        return pd.DataFrame()
+
+    keep_columns = [
+        column
+        for column in (
+            "instrument_id",
+            "isin",
+            "name",
+            "ticker",
+            "quantity",
+            "history_complete",
+        )
+        if column in positions.columns
+    ]
+    positions = positions[keep_columns].copy()
+
+    positions = positions[
+        positions["quantity"].notna()
+        & (positions["quantity"].astype(float).abs() > 1e-12)
+    ].copy()
+
+    if positions.empty:
+        return pd.DataFrame()
+
+    valued_rows = []
+
     with engine.connect() as connection:
-        snapshot = connection.execute(
-            text(
-                """
-                SELECT
-                    id,
-                    date
-                FROM broker_snapshots
-                WHERE account_id = :account_id
-                  AND date <= :valuation_date
-                ORDER BY date DESC
-                LIMIT 1
-                """
-            ),
-            {
-                "account_id": account_id,
-                "valuation_date": valuation_date.isoformat(),
-            },
-        ).mappings().first()
-
-        if snapshot is not None:
-            snapshot_date = _to_date(snapshot["date"])
-
-            positions = pd.read_sql(
-                text(
-                    """
-                    SELECT
-                        broker_snapshot_positions.instrument_id,
-                        instruments.isin,
-                        instruments.name,
-                        instruments.ticker,
-                        broker_snapshot_positions.quantity
-                    FROM broker_snapshot_positions
-                    JOIN instruments
-                        ON broker_snapshot_positions.instrument_id = instruments.id
-                    WHERE broker_snapshot_positions.broker_snapshot_id = :snapshot_id
-                    """
-                ),
-                connection,
-                params={"snapshot_id": snapshot["id"]},
-            )
-
-            later_quantities = pd.read_sql(
-                text(
-                    """
-                    SELECT
-                        broker_transactions.instrument_id,
-                        SUM(broker_transactions.quantity) AS quantity_change
-                    FROM broker_transactions
-                    WHERE broker_transactions.account_id = :account_id
-                      AND broker_transactions.booking_date > :snapshot_date
-                      AND broker_transactions.booking_date <= :valuation_date
-                      AND broker_transactions.instrument_id IS NOT NULL
-                      AND broker_transactions.quantity IS NOT NULL
-                    GROUP BY broker_transactions.instrument_id
-                    """
-                ),
-                connection,
-                params={
-                    "account_id": account_id,
-                    "snapshot_date": snapshot_date.isoformat(),
-                    "valuation_date": valuation_date.isoformat(),
-                },
-            )
-
-            if not later_quantities.empty:
-                existing_ids = set(positions["instrument_id"].astype(int))
-                new_ids = [
-                    int(value)
-                    for value in later_quantities["instrument_id"]
-                    if int(value) not in existing_ids
-                ]
-
-                if new_ids:
-                    placeholders = ", ".join(
-                        f":instrument_{index}"
-                        for index in range(len(new_ids))
-                    )
-                    params = {
-                        f"instrument_{index}": instrument_id
-                        for index, instrument_id in enumerate(new_ids)
-                    }
-
-                    new_instruments = pd.read_sql(
-                        text(
-                            f"""
-                            SELECT
-                                id AS instrument_id,
-                                isin,
-                                name,
-                                ticker
-                            FROM instruments
-                            WHERE id IN ({placeholders})
-                            """
-                        ),
-                        connection,
-                        params=params,
-                    )
-                    new_instruments["quantity"] = 0.0
-                    positions = pd.concat(
-                        [positions, new_instruments],
-                        ignore_index=True,
-                    )
-
-                positions = positions.merge(
-                    later_quantities,
-                    on="instrument_id",
-                    how="left",
-                )
-                positions["quantity"] = (
-                    positions["quantity"].astype(float)
-                    + positions["quantity_change"].fillna(0.0).astype(float)
-                )
-                positions = positions.drop(columns=["quantity_change"])
-        else:
-            positions = reconstruct_holdings(
-                account_id=account_id,
-                as_of_date=valuation_date,
-                strict=False,
-            )
-
-            if positions.empty:
-                return pd.DataFrame()
-
-            keep_columns = [
-                column
-                for column in (
-                    "instrument_id",
-                    "isin",
-                    "name",
-                    "ticker",
-                    "quantity",
-                )
-                if column in positions.columns
-            ]
-            positions = positions[keep_columns].copy()
-
-        if positions.empty:
-            return positions
-
-        positions = positions[
-            positions["quantity"].notna()
-            & (positions["quantity"].astype(float).abs() > 1e-12)
-        ].copy()
-
-        valued_rows = []
-
         for row in positions.itertuples(index=False):
             price = load_cached_price_on_or_before(
                 connection=connection,
@@ -892,11 +817,13 @@ def load_current_broker_holdings(
                         if price is not None
                         else None
                     ),
+                    "history_complete": bool(
+                        getattr(row, "history_complete", False)
+                    ),
                 }
             )
 
     return pd.DataFrame(valued_rows)
-
 
 def build_broker_overview_history(
     account_ids: list[int],
@@ -941,9 +868,27 @@ def build_broker_overview_history(
     if not histories:
         return pd.DataFrame()
 
-    combined = pd.concat(histories, ignore_index=True)
+    combined = pd.concat(
+        histories,
+        ignore_index=True,
+    )
+
+    combined["date"] = pd.to_datetime(
+        combined["date"],
+    ).dt.date
+
+    combined["securities_value"] = pd.to_numeric(
+        combined["securities_value"],
+        errors="coerce",
+    )
+
     combined["cash_value"] = pd.to_numeric(
         combined["cash_value"],
+        errors="coerce",
+    )
+
+    combined["total_value"] = pd.to_numeric(
+        combined["total_value"],
         errors="coerce",
     )
 

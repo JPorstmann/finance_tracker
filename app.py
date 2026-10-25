@@ -34,6 +34,7 @@ from finance_tracker.market_data.sync import (
     sync_market_prices,
 )
 from finance_tracker.market_data.ticker_review import refresh_ticker_review_queue
+from finance_tracker.manual_broker_flows import sync_manual_broker_flows
 
 
 
@@ -75,6 +76,8 @@ def scan_and_match() -> int:
     sync_instrument_metadata()
     refresh_ticker_review_queue()
 
+    # inter account transfers
+    sync_manual_broker_flows()
     find_transfer_candidates()
 
     return imported_files

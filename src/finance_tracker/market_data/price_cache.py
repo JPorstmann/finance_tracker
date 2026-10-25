@@ -228,11 +228,12 @@ def cache_price_history(
     """
     Retrieve and cache missing Yahoo historical prices.
 
-    Existing cached data is reused. Missing history before the earliest cached price
-    and after the latest cached price is fetched separately.
+    For a new instrument, the requested historical range is fetched once.
+    After prices exist, only dates after the latest cached price are fetched.
 
-    If Yahoo has no data for an older requested range, the earliest available
-    Yahoo price is cached instead.
+    Missing history before the first available Yahoo price is deliberately not
+    retried because this commonly represents a period before the instrument
+    existed or before Yahoo provides data.
 
     Args:
         connection: Active database connection.
@@ -245,7 +246,7 @@ def cache_price_history(
         currency: Trading currency.
 
     Returns:
-        Number of newly fetched or fallback-cached price rows.
+        Number of newly cached price rows.
     """
     earliest_cached, latest_cached = _load_cached_date_range(
         connection=connection,
@@ -277,50 +278,21 @@ def cache_price_history(
             currency=currency,
         )
 
-    fetched_rows = 0
+    if end_date <= latest_cached:
+        return 0
 
-    if start_date < earliest_cached:
-        left_end = earliest_cached - timedelta(days=1)
+    right_start = latest_cached + timedelta(days=1)
 
-        left_rows = _cache_price_range(
-            connection=connection,
-            instrument_id=instrument_id,
-            ticker=ticker,
-            exchange=exchange,
-            price_lookup_key=price_lookup_key,
-            start_date=start_date,
-            end_date=left_end,
-            currency=currency,
-        )
-
-        fetched_rows += left_rows
-
-        if left_rows == 0:
-            fetched_rows += _cache_earliest_available_price(
-                connection=connection,
-                instrument_id=instrument_id,
-                ticker=ticker,
-                exchange=exchange,
-                price_lookup_key=price_lookup_key,
-                target_date=start_date,
-                currency=currency,
-            )
-
-    if end_date > latest_cached:
-        right_start = latest_cached + timedelta(days=1)
-
-        fetched_rows += _cache_price_range(
-            connection=connection,
-            instrument_id=instrument_id,
-            ticker=ticker,
-            exchange=exchange,
-            price_lookup_key=price_lookup_key,
-            start_date=right_start,
-            end_date=end_date,
-            currency=currency,
-        )
-
-    return fetched_rows
+    return _cache_price_range(
+        connection=connection,
+        instrument_id=instrument_id,
+        ticker=ticker,
+        exchange=exchange,
+        price_lookup_key=price_lookup_key,
+        start_date=right_start,
+        end_date=end_date,
+        currency=currency,
+    )
 
 def cache_price_for_date(
     connection: Connection,

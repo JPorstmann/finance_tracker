@@ -29,6 +29,7 @@ from finance_tracker.broker_analytics import (
 from finance_tracker.valuation import (
     value_broker_account,
 )
+from finance_tracker.views.manual_snapshots import render_manual_snapshot_entry
 
 
 INCOME_TRANSACTION_TYPES = {
@@ -243,6 +244,8 @@ def render_broker_account(
     """Render an individual broker account dashboard."""
     st.header(account.name)
     st.caption(f"{account.institution} · Broker")
+
+    render_manual_snapshot_entry(account_id=account.id)
 
     snapshot = load_latest_broker_snapshot(account.id)
     transactions = load_broker_transactions(
