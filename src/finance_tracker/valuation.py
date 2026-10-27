@@ -3,6 +3,7 @@ from datetime import date
 import pandas as pd
 from sqlalchemy import text
 
+from finance_tracker.corporate_actions import apply_quantity_corporate_actions
 from finance_tracker.db import engine
 from finance_tracker.holdings import reconstruct_holdings
 from finance_tracker.market_data.price_cache import load_cached_price_on_or_before
@@ -783,6 +784,66 @@ def _load_snapshot_anchor(
         positions,
     )
 
+def _load_instrument_isins(
+    instrument_ids: set[int],
+) -> dict[int, str]:
+    """Load ISINs for a set of instrument IDs."""
+    if not instrument_ids:
+        return {}
+
+    placeholders = ", ".join(
+        f":instrument_{index}"
+        for index in range(len(instrument_ids))
+    )
+    params = {
+        f"instrument_{index}": instrument_id
+        for index, instrument_id in enumerate(sorted(instrument_ids))
+    }
+
+    with engine.connect() as connection:
+        rows = connection.execute(
+            text(
+                f"""
+                SELECT
+                    id,
+                    isin
+                FROM instruments
+                WHERE id IN ({placeholders})
+                """
+            ),
+            params,
+        ).mappings().all()
+
+    return {
+        int(row["id"]): str(row["isin"])
+        for row in rows
+    }
+
+
+def _apply_corporate_actions_to_quantities(
+    quantity_by_instrument: dict[int, float],
+    isin_by_instrument: dict[int, str],
+    start_date: date,
+    end_date: date,
+) -> None:
+    """Apply quantity-changing corporate actions in place."""
+    if end_date <= start_date:
+        return
+
+    for instrument_id in list(quantity_by_instrument):
+        isin = isin_by_instrument.get(instrument_id)
+
+        if isin is None:
+            continue
+
+        quantity_by_instrument[instrument_id] = apply_quantity_corporate_actions(
+            isin=isin,
+            quantity=float(quantity_by_instrument[instrument_id]),
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+
 def _reconstruct_holdings_from_snapshot(
     account_id: int,
     snapshot_date: date,
@@ -790,22 +851,25 @@ def _reconstruct_holdings_from_snapshot(
     valuation_date: date,
 ) -> pd.DataFrame:
     """
-    Reconstruct holdings forward from an official snapshot.
+    Reconstruct holdings forward from an authoritative snapshot.
+
+    Snapshot quantities are treated as exact. Later transaction quantities are
+    applied chronologically, with configured corporate actions applied between
+    transaction dates. Scalable sell quantities are already stored as negative
+    values, so quantities are added directly rather than negated a second time.
 
     Args:
         account_id: Broker account database ID.
-        snapshot_date: Official snapshot date.
+        snapshot_date: Authoritative snapshot date.
         snapshot_positions: Positions reported by the snapshot.
         valuation_date: Requested valuation date.
 
     Returns:
         Reconstructed position quantities.
     """
-    holdings = snapshot_positions.copy()
-
     quantity_by_instrument = {
         int(row.instrument_id): float(row.quantity)
-        for row in holdings.itertuples(index=False)
+        for row in snapshot_positions.itertuples(index=False)
     }
 
     estimated_quantities, _ = _load_estimated_contribution_buys(
@@ -818,11 +882,8 @@ def _reconstruct_holdings_from_snapshot(
 
     for instrument_id, quantity in estimated_quantities.items():
         quantity_by_instrument[instrument_id] = (
-                quantity_by_instrument.get(
-                    instrument_id,
-                    0.0,
-                )
-                + quantity
+            quantity_by_instrument.get(instrument_id, 0.0)
+            + quantity
         )
 
     with engine.connect() as connection:
@@ -831,6 +892,7 @@ def _reconstruct_holdings_from_snapshot(
                 """
                 SELECT
                     instrument_id,
+                    booking_date,
                     transaction_type,
                     quantity
                 FROM broker_transactions
@@ -850,26 +912,56 @@ def _reconstruct_holdings_from_snapshot(
             },
         ).mappings().all()
 
-    for trade in trades:
-        instrument_id = int(trade["instrument_id"])
-        quantity = float(trade["quantity"])
+    instrument_ids = set(quantity_by_instrument)
+    instrument_ids.update(
+        int(trade["instrument_id"])
+        for trade in trades
+    )
+    isin_by_instrument = _load_instrument_isins(
+        instrument_ids
+    )
 
-        quantity_by_instrument.setdefault(
-            instrument_id,
-            0.0,
+    current_date = snapshot_date
+
+    for trade in trades:
+        trade_date = date.fromisoformat(
+            str(trade["booking_date"])
         )
 
-        if trade["transaction_type"] == "buy":
-            quantity_by_instrument[instrument_id] += quantity
+        if trade_date > current_date:
+            _apply_corporate_actions_to_quantities(
+                quantity_by_instrument=quantity_by_instrument,
+                isin_by_instrument=isin_by_instrument,
+                start_date=current_date,
+                end_date=trade_date,
+            )
+            current_date = trade_date
 
-        elif trade["transaction_type"] == "sell":
-            quantity_by_instrument[instrument_id] -= quantity
+        instrument_id = int(
+            trade["instrument_id"]
+        )
+        signed_quantity = float(
+            trade["quantity"]
+        )
+
+        quantity_by_instrument[instrument_id] = (
+            quantity_by_instrument.get(instrument_id, 0.0)
+            + signed_quantity
+        )
+
+    if current_date < valuation_date:
+        _apply_corporate_actions_to_quantities(
+            quantity_by_instrument=quantity_by_instrument,
+            isin_by_instrument=isin_by_instrument,
+            start_date=current_date,
+            end_date=valuation_date,
+        )
 
     rows = []
 
     with engine.connect() as connection:
         for instrument_id, quantity in quantity_by_instrument.items():
-            if quantity <= 0:
+            if quantity <= 1e-12:
                 continue
 
             instrument = connection.execute(

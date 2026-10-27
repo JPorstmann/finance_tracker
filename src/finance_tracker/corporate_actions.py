@@ -31,7 +31,7 @@ def get_corporate_actions(
     end_date: date | None = None,
 ) -> list[dict]:
     """
-    Return configured corporate actions for an instrument.
+    Return corporate actions for an instrument.
 
     Args:
         isin: Instrument ISIN.
@@ -39,7 +39,7 @@ def get_corporate_actions(
         end_date: Optional inclusive upper date bound.
 
     Returns:
-        Matching corporate actions ordered by date.
+        Matching actions ordered chronologically.
     """
     actions = list(
         CORPORATE_ACTIONS.get(
@@ -79,7 +79,7 @@ def apply_quantity_corporate_actions(
 
     Args:
         isin: Instrument ISIN.
-        quantity: Quantity before the corporate actions.
+        quantity: Quantity before the actions.
         start_date: Exclusive starting date.
         end_date: Inclusive ending date.
 

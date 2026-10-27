@@ -1,24 +1,34 @@
+from __future__ import annotations
+
 from datetime import date
 
 import pandas as pd
 from sqlalchemy import text
 
+from finance_tracker.corporate_actions import (
+    apply_quantity_corporate_actions,
+)
 from finance_tracker.db import engine
+
+
+QUANTITY_EPSILON = 1e-9
 
 
 def load_broker_transactions(
     account_id: int,
     as_of_date: date | None = None,
+    after_date: date | None = None,
 ) -> pd.DataFrame:
     """
-    Load instrument-related transactions for a broker account.
+    Load instrument-related broker transactions.
 
     Args:
-        account_id: Database ID of the broker account.
-        as_of_date: Optional inclusive reconstruction date.
+        account_id: Broker account database ID.
+        as_of_date: Optional inclusive upper date bound.
+        after_date: Optional exclusive lower date bound.
 
     Returns:
-        Chronologically ordered broker transaction DataFrame.
+        Chronologically ordered transaction DataFrame.
     """
     query = """
         SELECT
@@ -39,15 +49,27 @@ def load_broker_transactions(
           AND broker_transactions.instrument_id IS NOT NULL
     """
 
-    params = {
+    params: dict[str, object] = {
         "account_id": account_id,
     }
+
+    if after_date is not None:
+        query += """
+            AND broker_transactions.booking_date > :after_date
+        """
+
+        params["after_date"] = (
+            after_date.isoformat()
+        )
 
     if as_of_date is not None:
         query += """
             AND broker_transactions.booking_date <= :as_of_date
         """
-        params["as_of_date"] = as_of_date.isoformat()
+
+        params["as_of_date"] = (
+            as_of_date.isoformat()
+        )
 
     query += """
         ORDER BY
@@ -60,48 +82,511 @@ def load_broker_transactions(
             text(query),
             connection,
             params=params,
-            parse_dates=["booking_date"],
+            parse_dates=[
+                "booking_date",
+            ],
         )
 
 
-def _create_holding(transaction) -> dict:
+def _load_latest_snapshot(
+    account_id: int,
+    as_of_date: date,
+) -> tuple[date, pd.DataFrame] | None:
     """
-    Create an empty holding state for an instrument.
+    Load the latest broker snapshot on or before a date.
 
     Args:
-        transaction: Broker transaction row.
+        account_id: Broker account database ID.
+        as_of_date: Inclusive snapshot upper bound.
 
     Returns:
-        Initial holding state.
+        Snapshot date and positions, or None.
     """
+    with engine.connect() as connection:
+        snapshot = connection.execute(
+            text(
+                """
+                SELECT
+                    id,
+                    date
+                FROM broker_snapshots
+                WHERE account_id = :account_id
+                  AND date <= :as_of_date
+                ORDER BY date DESC
+                LIMIT 1
+                """
+            ),
+            {
+                "account_id": account_id,
+                "as_of_date": (
+                    as_of_date.isoformat()
+                ),
+            },
+        ).mappings().first()
+
+        if snapshot is None:
+            return None
+
+        positions = pd.read_sql(
+            text(
+                """
+                SELECT
+                    broker_snapshot_positions.instrument_id,
+                    instruments.isin,
+                    instruments.name,
+                    broker_snapshot_positions.quantity
+                FROM broker_snapshot_positions
+                JOIN instruments
+                    ON instruments.id =
+                       broker_snapshot_positions.instrument_id
+                WHERE
+                    broker_snapshot_positions.broker_snapshot_id =
+                    :snapshot_id
+                """
+            ),
+            connection,
+            params={
+                "snapshot_id": int(
+                    snapshot["id"]
+                ),
+            },
+        )
+
+    snapshot_date = date.fromisoformat(
+        str(snapshot["date"])
+    )
+
+    return (
+        snapshot_date,
+        positions,
+    )
+
+
+def _create_transaction_holding(
+    transaction,
+) -> dict:
+    """Create an empty transaction-derived holding."""
     return {
-        "instrument_id": int(transaction.instrument_id),
+        "instrument_id": int(
+            transaction.instrument_id
+        ),
         "isin": transaction.isin,
         "name": transaction.name,
         "quantity": 0.0,
         "cost_basis": 0.0,
+        "average_cost": float("nan"),
         "history_complete": True,
         "history_issue": None,
+        "quantity_source": "transactions",
+        "cost_basis_complete": True,
     }
 
 
-def _mark_incomplete(
-    holding: dict,
-    message: str,
+def _create_snapshot_holding(
+    row,
+) -> dict:
+    """Create an authoritative quantity state from a snapshot."""
+    return {
+        "instrument_id": int(
+            row.instrument_id
+        ),
+        "isin": row.isin,
+        "name": row.name,
+        "quantity": float(
+            row.quantity
+        ),
+        "cost_basis": float("nan"),
+        "average_cost": float("nan"),
+        "history_complete": True,
+        "history_issue": None,
+        "quantity_source": "snapshot",
+        "cost_basis_complete": False,
+    }
+
+
+def _load_instrument_identity(
+    instrument_id: int,
+) -> dict:
+    """Load ISIN and name for an instrument ID."""
+    with engine.connect() as connection:
+        row = connection.execute(
+            text(
+                """
+                SELECT
+                    id,
+                    isin,
+                    name
+                FROM instruments
+                WHERE id = :instrument_id
+                """
+            ),
+            {
+                "instrument_id": instrument_id,
+            },
+        ).mappings().one()
+
+    return dict(
+        row
+    )
+
+
+def _apply_corporate_actions(
+    holdings: dict[int, dict],
+    start_date: date,
+    end_date: date,
+) -> None:
+    """Apply corporate actions to all open holdings."""
+    if end_date <= start_date:
+        return
+
+    for holding in holdings.values():
+        quantity = holding[
+            "quantity"
+        ]
+
+        if pd.isna(quantity):
+            continue
+
+        holding["quantity"] = (
+            apply_quantity_corporate_actions(
+                isin=holding["isin"],
+                quantity=float(
+                    quantity
+                ),
+                start_date=start_date,
+                end_date=end_date,
+            )
+        )
+
+
+def _apply_transaction(
+    holdings: dict[int, dict],
+    transaction,
+    strict: bool,
 ) -> None:
     """
-    Mark a holding as having incomplete transaction history.
+    Apply one buy or sell transaction.
 
-    Args:
-        holding: Holding state.
-        message: Description of the reconstruction problem.
+    Scalable extraction already stores buys as positive quantities and
+    sells as negative quantities.
     """
-    holding["history_complete"] = False
-    holding["history_issue"] = message
+    if transaction.transaction_type not in {
+        "buy",
+        "sell",
+    }:
+        return
 
-    # Quantity and cost basis cannot be considered reliable anymore.
-    holding["quantity"] = float("nan")
-    holding["cost_basis"] = float("nan")
+    if pd.isna(
+        transaction.quantity
+    ):
+        return
+
+    instrument_id = int(
+        transaction.instrument_id
+    )
+
+    if instrument_id not in holdings:
+        identity = _load_instrument_identity(
+            instrument_id
+        )
+
+        holdings[instrument_id] = {
+            "instrument_id": instrument_id,
+            "isin": identity["isin"],
+            "name": identity["name"],
+            "quantity": 0.0,
+            "cost_basis": 0.0,
+            "average_cost": float("nan"),
+            "history_complete": True,
+            "history_issue": None,
+            "quantity_source": "transactions",
+            "cost_basis_complete": True,
+        }
+
+    holding = holdings[
+        instrument_id
+    ]
+
+    signed_quantity = float(
+        transaction.quantity
+    )
+
+    if transaction.transaction_type == "buy":
+        holding["quantity"] += (
+            signed_quantity
+        )
+
+        if holding[
+            "cost_basis_complete"
+        ]:
+            holding["cost_basis"] += abs(
+                float(
+                    transaction.amount
+                )
+            )
+
+        return
+
+    sold_quantity = abs(
+        signed_quantity
+    )
+
+    current_quantity = float(
+        holding["quantity"]
+    )
+
+    if (
+        current_quantity
+        + QUANTITY_EPSILON
+        < sold_quantity
+    ):
+        message = (
+            f"Cannot sell {sold_quantity} units "
+            f"of {holding['isin']}: only "
+            f"{current_quantity} reconstructed."
+        )
+
+        if strict:
+            raise ValueError(
+                message
+            )
+
+        holding[
+            "history_complete"
+        ] = False
+
+        holding[
+            "history_issue"
+        ] = message
+
+        return
+
+    if (
+        holding["cost_basis_complete"]
+        and current_quantity > 0
+    ):
+        average_cost = (
+            float(
+                holding["cost_basis"]
+            )
+            / current_quantity
+        )
+
+        holding["cost_basis"] -= (
+            sold_quantity
+            * average_cost
+        )
+
+    holding["quantity"] -= (
+        sold_quantity
+    )
+
+
+def _finalize_holdings(
+    holdings: dict[int, dict],
+) -> pd.DataFrame:
+    """Convert holding state to the public DataFrame."""
+    rows = []
+
+    for holding in holdings.values():
+        quantity = float(
+            holding["quantity"]
+        )
+
+        if abs(
+            quantity
+        ) < QUANTITY_EPSILON:
+            quantity = 0.0
+
+        if quantity <= 0:
+            continue
+
+        row = dict(
+            holding
+        )
+
+        row["quantity"] = quantity
+
+        if (
+            row[
+                "cost_basis_complete"
+            ]
+            and pd.notna(
+                row["cost_basis"]
+            )
+            and quantity > 0
+        ):
+            row["average_cost"] = (
+                float(
+                    row["cost_basis"]
+                )
+                / quantity
+            )
+
+        else:
+            row["cost_basis"] = (
+                float("nan")
+            )
+
+            row["average_cost"] = (
+                float("nan")
+            )
+
+        rows.append(
+            row
+        )
+
+    if not rows:
+        return pd.DataFrame()
+
+    return (
+        pd.DataFrame(
+            rows
+        )
+        .sort_values(
+            "name"
+        )
+        .reset_index(
+            drop=True
+        )
+    )
+
+
+def _reconstruct_from_transactions(
+    account_id: int,
+    as_of_date: date,
+    strict: bool,
+) -> pd.DataFrame:
+    """Reconstruct holdings without a snapshot anchor."""
+    transactions = load_broker_transactions(
+        account_id=account_id,
+        as_of_date=as_of_date,
+    )
+
+    if transactions.empty:
+        return pd.DataFrame()
+
+    holdings: dict[int, dict] = {}
+
+    current_date = (
+        transactions.iloc[0][
+            "booking_date"
+        ].date()
+    )
+
+    for transaction in transactions.itertuples(
+        index=False
+    ):
+        transaction_date = (
+            transaction.booking_date.date()
+        )
+
+        if transaction_date > current_date:
+            _apply_corporate_actions(
+                holdings=holdings,
+                start_date=current_date,
+                end_date=transaction_date,
+            )
+
+            current_date = (
+                transaction_date
+            )
+
+        if (
+            int(
+                transaction.instrument_id
+            )
+            not in holdings
+        ):
+            holdings[
+                int(
+                    transaction.instrument_id
+                )
+            ] = _create_transaction_holding(
+                transaction
+            )
+
+        _apply_transaction(
+            holdings=holdings,
+            transaction=transaction,
+            strict=strict,
+        )
+
+    if current_date < as_of_date:
+        _apply_corporate_actions(
+            holdings=holdings,
+            start_date=current_date,
+            end_date=as_of_date,
+        )
+
+    return _finalize_holdings(
+        holdings
+    )
+
+
+def _reconstruct_from_snapshot(
+    account_id: int,
+    snapshot_date: date,
+    snapshot_positions: pd.DataFrame,
+    as_of_date: date,
+    strict: bool,
+) -> pd.DataFrame:
+    """Reconstruct holdings forward from an exact snapshot."""
+    holdings = {
+        int(
+            row.instrument_id
+        ): _create_snapshot_holding(
+            row
+        )
+        for row in snapshot_positions.itertuples(
+            index=False
+        )
+    }
+
+    transactions = load_broker_transactions(
+        account_id=account_id,
+        as_of_date=as_of_date,
+        after_date=snapshot_date,
+    )
+
+    current_date = (
+        snapshot_date
+    )
+
+    for transaction in transactions.itertuples(
+        index=False
+    ):
+        transaction_date = (
+            transaction.booking_date.date()
+        )
+
+        if transaction_date > current_date:
+            _apply_corporate_actions(
+                holdings=holdings,
+                start_date=current_date,
+                end_date=transaction_date,
+            )
+
+            current_date = (
+                transaction_date
+            )
+
+        _apply_transaction(
+            holdings=holdings,
+            transaction=transaction,
+            strict=strict,
+        )
+
+    if current_date < as_of_date:
+        _apply_corporate_actions(
+            holdings=holdings,
+            start_date=current_date,
+            end_date=as_of_date,
+        )
+
+    return _finalize_holdings(
+        holdings
+    )
 
 
 def reconstruct_holdings(
@@ -110,142 +595,48 @@ def reconstruct_holdings(
     strict: bool = True,
 ) -> pd.DataFrame:
     """
-    Reconstruct broker holdings from buy and sell transactions.
+    Reconstruct broker holdings at a requested date.
 
-    Average acquisition cost is used when reducing a position through sales.
+    The latest broker snapshot on or before the valuation date is preferred
+    as an exact quantity anchor. Transactions and corporate actions are then
+    replayed forward from that snapshot.
 
-    In strict mode, inconsistent transaction history raises an exception.
-    In non-strict mode, affected instruments are marked as incomplete and
-    retained in the result without calculated quantity or cost basis.
+    If no snapshot exists, reconstruction starts from broker transactions.
 
     Args:
-        account_id: Database ID of the broker account.
-        as_of_date: Optional inclusive reconstruction date.
-        strict: Raise on incomplete transaction history when True.
+        account_id: Broker account database ID.
+        as_of_date: Optional inclusive valuation date.
+        strict: Raise on inconsistent sales when True.
 
     Returns:
-        DataFrame containing reconstructed holdings.
-
-    Raises:
-        ValueError: If transaction history is inconsistent in strict mode.
+        Reconstructed holdings.
     """
-    transactions = load_broker_transactions(
+    target_date = (
+        as_of_date
+        or date.today()
+    )
+
+    snapshot = _load_latest_snapshot(
         account_id=account_id,
-        as_of_date=as_of_date,
+        as_of_date=target_date,
     )
 
-    holdings: dict[int, dict] = {}
-
-    for transaction in transactions.itertuples(index=False):
-        if transaction.transaction_type not in {"buy", "sell"}:
-            continue
-
-        if pd.isna(transaction.quantity):
-            continue
-
-        instrument_id = int(transaction.instrument_id)
-
-        if instrument_id not in holdings:
-            holdings[instrument_id] = _create_holding(transaction)
-
-        holding = holdings[instrument_id]
-
-        # Once history is known to be incomplete, further reconstruction for
-        # this instrument would create false precision.
-        if not holding["history_complete"]:
-            continue
-
-        quantity = float(transaction.quantity)
-        amount = float(transaction.amount)
-
-        if transaction.transaction_type == "buy":
-            holding["quantity"] += quantity
-            holding["cost_basis"] += abs(amount)
-            continue
-
-        sold_quantity = abs(quantity)
-        current_quantity = holding["quantity"]
-
-        if current_quantity <= 0:
-            message = (
-                f"Cannot sell {sold_quantity} units of {transaction.isin}: "
-                "no reconstructed holding exists."
-            )
-
-            if strict:
-                raise ValueError(message)
-
-            _mark_incomplete(
-                holding=holding,
-                message=message,
-            )
-            continue
-
-        if sold_quantity > current_quantity + 1e-9:
-            message = (
-                f"Cannot sell {sold_quantity} units of {transaction.isin}: "
-                f"only {current_quantity} units are reconstructed."
-            )
-
-            if strict:
-                raise ValueError(message)
-
-            _mark_incomplete(
-                holding=holding,
-                message=message,
-            )
-            continue
-
-        average_cost = (
-            holding["cost_basis"] / current_quantity
+    if snapshot is None:
+        return _reconstruct_from_transactions(
+            account_id=account_id,
+            as_of_date=target_date,
+            strict=strict,
         )
 
-        holding["quantity"] -= sold_quantity
-        holding["cost_basis"] -= (
-            sold_quantity * average_cost
-        )
+    (
+        snapshot_date,
+        snapshot_positions,
+    ) = snapshot
 
-    result = pd.DataFrame(
-        holdings.values()
+    return _reconstruct_from_snapshot(
+        account_id=account_id,
+        snapshot_date=snapshot_date,
+        snapshot_positions=snapshot_positions,
+        as_of_date=target_date,
+        strict=strict,
     )
-
-    if result.empty:
-        return result
-
-    complete_mask = result["history_complete"]
-
-    result.loc[
-        complete_mask & (result["quantity"].abs() < 1e-9),
-        "quantity",
-    ] = 0.0
-
-    result.loc[
-        complete_mask & (result["cost_basis"].abs() < 1e-9),
-        "cost_basis",
-    ] = 0.0
-
-    # Remove fully closed positions only when their history is complete.
-    result = result[
-        (~result["history_complete"])
-        | (result["quantity"] > 0)
-    ].copy()
-
-    result["average_cost"] = float("nan")
-
-    valid_cost_mask = (
-        result["history_complete"]
-        & result["quantity"].notna()
-        & (result["quantity"] > 0)
-    )
-
-    result.loc[
-        valid_cost_mask,
-        "average_cost",
-    ] = (
-        result.loc[valid_cost_mask, "cost_basis"]
-        / result.loc[valid_cost_mask, "quantity"]
-    )
-
-    return result.sort_values(
-        "name"
-    ).reset_index(drop=True)
