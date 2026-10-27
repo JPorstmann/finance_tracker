@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
 
 from sqlalchemy import text
 
+from finance_tracker.corporate_actions import (
+    apply_quantity_corporate_actions,
+    get_corporate_actions,
+)
 from finance_tracker.db import engine
 from finance_tracker.instruments import (
     get_or_create_instrument,
@@ -16,7 +21,11 @@ from finance_tracker.market_data.price_cache import (
     cache_price_history,
     load_cached_price_on_or_before,
 )
-from finance_tracker.market_data.yahoo import get_daily_prices
+from finance_tracker.market_data.yahoo import (
+    build_yahoo_symbol,
+    get_daily_prices,
+    get_latest_price,
+)
 from finance_tracker.scalable_baader_transfer import (
     TransferStatement,
     extract_transfer_statement,
@@ -24,17 +33,28 @@ from finance_tracker.scalable_baader_transfer import (
 
 
 SNAPSHOT_SOURCE = "reconstructed"
-SNAPSHOT_NOTE = "Scalable/Baader migration opening anchor"
+SNAPSHOT_NOTE = "Scalable/Baader migration full-account opening anchor"
 
 MAX_PRICE_AGE_DAYS = 7
+QUANTITY_EPSILON = 1e-9
+
+# The Scalable monthly transaction PDFs observed so far report purchased/sold
+# quantities to two decimal places. This is used ONLY to estimate a possible
+# reconstruction-rounding range. It never modifies stored quantities.
+TRANSACTION_QUANTITY_DECIMAL_PLACES = 2
+
+TRANSACTION_QUANTITY_HALF_STEP = (
+    0.5
+    * 10 ** -TRANSACTION_QUANTITY_DECIMAL_PLACES
+)
 
 
-# These overrides apply ONLY to the migration.
-#
-# They do not alter the permanent instrument mapping in the database and
-# their prices are not written to security_prices.
-#
-# The quote currency must describe the actual Yahoo listing.
+ACCOUNT_RECONSTRUCTION_MODES = {
+    "scalable_broker": "transactions_from_inception",
+    "scalable_primary": "snapshot_anchor",
+}
+
+
 MIGRATION_PRICE_OVERRIDES = {
     "JE00BN2CJ301": {
         "symbol": "WGLD.L",
@@ -50,32 +70,75 @@ MIGRATION_PRICE_OVERRIDES = {
         "fixed_price": 103.24,
         "price_date": date(2025, 12, 5),
         "quote_currency": "EUR",
-        "source": "manual:GQ6181:2025-12-05",
+        "source": "manual:migration-document:2025-12-05",
     },
     "GB00BLD4ZL17": {
-        "symbol": "BITC.DE",
+        "fixed_price": 75.29,
+        "price_date": date(2025, 12, 5),
         "quote_currency": "EUR",
+        "source": "manual:migration-document:2025-12-05",
     },
 }
+
+
+YAHOO_SYMBOL_CANDIDATES = {
+    "IE00B4ND3602": [
+        {
+            "symbol": "EGLN.L",
+            "quote_currency": "EUR",
+        },
+        {
+            "symbol": "IGLN.L",
+            "quote_currency": "USD",
+        },
+        {
+            "symbol": "SGLN.L",
+            "quote_currency": "GBP",
+        },
+    ],
+    "US18915M1071": [
+        {
+            "symbol": "NET",
+            "quote_currency": "USD",
+        },
+    ],
+    "US22788C1053": [
+        {
+            "symbol": "CRWD",
+            "quote_currency": "USD",
+            "historical_price_factor": 4.0,
+        },
+    ],
+    "US35834F1049": [
+        {
+            "symbol": "TE",
+            "quote_currency": "USD",
+        },
+    ],
+    "US7731211089": [
+        {
+            "symbol": "RKLB",
+            "quote_currency": "USD",
+        },
+    ],
+}
+
+
+def _normalize_date(value) -> date:
+    """Normalize a database or market-data date."""
+    if isinstance(value, date):
+        return value
+
+    return date.fromisoformat(
+        str(value)[:10]
+    )
 
 
 def _load_account(
     connection,
     account_key: str,
 ) -> dict:
-    """
-    Load the destination broker account.
-
-    Args:
-        connection: Active database connection.
-        account_key: Account key from the database.
-
-    Returns:
-        Account database row.
-
-    Raises:
-        ValueError: If the account does not exist or is not a broker account.
-    """
+    """Load a broker account."""
     account = connection.execute(
         text(
             """
@@ -111,19 +174,7 @@ def _load_instrument(
     connection,
     isin: str,
 ) -> dict:
-    """
-    Load one instrument by ISIN.
-
-    Args:
-        connection: Active database connection.
-        isin: Instrument ISIN.
-
-    Returns:
-        Instrument database row.
-
-    Raises:
-        ValueError: If the instrument does not exist.
-    """
+    """Load an instrument by ISIN."""
     instrument = connection.execute(
         text(
             """
@@ -154,26 +205,539 @@ def _load_instrument(
     return dict(instrument)
 
 
+def _load_instrument_by_id(
+    connection,
+    instrument_id: int,
+) -> dict:
+    """Load an instrument by database ID."""
+    instrument = connection.execute(
+        text(
+            """
+            SELECT
+                id,
+                isin,
+                name,
+                ticker,
+                exchange,
+                currency,
+                price_provider,
+                price_lookup_key,
+                mapping_status
+            FROM instruments
+            WHERE id = :instrument_id
+            """
+        ),
+        {
+            "instrument_id": instrument_id,
+        },
+    ).mappings().first()
+
+    if instrument is None:
+        raise ValueError(
+            f"Unknown instrument ID: {instrument_id}"
+        )
+
+    return dict(instrument)
+
+
+def _get_snapshot_position_fk_column(
+    connection,
+) -> str:
+    """Return the broker snapshot-position foreign-key column."""
+    rows = connection.execute(
+        text(
+            """
+            PRAGMA table_info(
+                broker_snapshot_positions
+            )
+            """
+        )
+    ).mappings().all()
+
+    columns = {
+        row["name"]
+        for row in rows
+    }
+
+    if "snapshot_id" in columns:
+        return "snapshot_id"
+
+    if "broker_snapshot_id" in columns:
+        return "broker_snapshot_id"
+
+    raise RuntimeError(
+        "broker_snapshot_positions has neither "
+        "snapshot_id nor broker_snapshot_id."
+    )
+
+
+def _load_latest_statement_snapshot(
+    connection,
+    account_id: int,
+    anchor_date: date,
+) -> dict:
+    """Load the latest statement snapshot before an anchor."""
+    snapshot = connection.execute(
+        text(
+            """
+            SELECT
+                id,
+                date,
+                securities_value,
+                cash_value,
+                total_value,
+                source,
+                note
+            FROM broker_snapshots
+            WHERE account_id = :account_id
+              AND source = 'statement'
+              AND date < :anchor_date
+            ORDER BY date DESC
+            LIMIT 1
+            """
+        ),
+        {
+            "account_id": account_id,
+            "anchor_date": anchor_date.isoformat(),
+        },
+    ).mappings().first()
+
+    if snapshot is None:
+        raise ValueError(
+            "No imported statement snapshot exists before "
+            f"{anchor_date} for this account."
+        )
+
+    return dict(snapshot)
+
+
+def _load_snapshot_positions(
+    connection,
+    snapshot_id: int,
+) -> dict[int, float]:
+    """Load quantities from a broker snapshot."""
+    snapshot_fk = _get_snapshot_position_fk_column(
+        connection
+    )
+
+    rows = connection.execute(
+        text(
+            f"""
+            SELECT
+                instrument_id,
+                quantity
+            FROM broker_snapshot_positions
+            WHERE {snapshot_fk} = :snapshot_id
+            """
+        ),
+        {
+            "snapshot_id": snapshot_id,
+        },
+    ).mappings().all()
+
+    return {
+        int(row["instrument_id"]): float(row["quantity"])
+        for row in rows
+    }
+
+
+def _load_transactions_between(
+    connection,
+    account_id: int,
+    start_date: date,
+    end_date: date,
+) -> list[dict]:
+    """Load broker transactions between two dates."""
+    rows = connection.execute(
+        text(
+            """
+            SELECT
+                id,
+                instrument_id,
+                booking_date,
+                transaction_type,
+                transaction_subtype,
+                quantity,
+                amount,
+                description
+            FROM broker_transactions
+            WHERE account_id = :account_id
+              AND booking_date > :start_date
+              AND booking_date <= :end_date
+            ORDER BY booking_date, id
+            """
+        ),
+        {
+            "account_id": account_id,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+        },
+    ).mappings().all()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+
+def _load_transactions_through(
+    connection,
+    account_id: int,
+    end_date: date,
+) -> list[dict]:
+    """Load all broker transactions from inception through a date."""
+    rows = connection.execute(
+        text(
+            """
+            SELECT
+                id,
+                instrument_id,
+                booking_date,
+                transaction_type,
+                transaction_subtype,
+                quantity,
+                amount,
+                description
+            FROM broker_transactions
+            WHERE account_id = :account_id
+              AND booking_date <= :end_date
+            ORDER BY booking_date, id
+            """
+        ),
+        {
+            "account_id": account_id,
+            "end_date": end_date.isoformat(),
+        },
+    ).mappings().all()
+
+    return [
+        dict(row)
+        for row in rows
+    ]
+
+
+def _count_quantity_transactions_through(
+    connection,
+    account_id: int,
+    end_date: date,
+) -> dict[int, int]:
+    """Count quantity-bearing transactions by instrument."""
+    rows = connection.execute(
+        text(
+            """
+            SELECT
+                instrument_id,
+                COUNT(*) AS transaction_count
+            FROM broker_transactions
+            WHERE account_id = :account_id
+              AND booking_date <= :end_date
+              AND instrument_id IS NOT NULL
+              AND quantity IS NOT NULL
+            GROUP BY instrument_id
+            """
+        ),
+        {
+            "account_id": account_id,
+            "end_date": end_date.isoformat(),
+        },
+    ).mappings().all()
+
+    return {
+        int(row["instrument_id"]): int(row["transaction_count"])
+        for row in rows
+    }
+
+
+def _apply_corporate_actions_to_quantities(
+    connection,
+    quantities: dict[int, float],
+    start_date: date,
+    end_date: date,
+) -> None:
+    """Apply quantity-changing corporate actions in place."""
+    if end_date <= start_date:
+        return
+
+    for instrument_id in list(
+        quantities
+    ):
+        instrument = _load_instrument_by_id(
+            connection=connection,
+            instrument_id=instrument_id,
+        )
+
+        quantities[instrument_id] = (
+            apply_quantity_corporate_actions(
+                isin=instrument["isin"],
+                quantity=quantities[instrument_id],
+                start_date=start_date,
+                end_date=end_date,
+            )
+        )
+
+
+def _remove_zero_quantities(
+    quantities: dict[int, float],
+) -> dict[int, float]:
+    """Remove effectively empty positions."""
+    return {
+        instrument_id: quantity
+        for instrument_id, quantity in quantities.items()
+        if abs(quantity) > QUANTITY_EPSILON
+    }
+
+
+def _reconstruct_from_transactions(
+    connection,
+    account: dict,
+    anchor_date: date,
+) -> tuple[dict[int, float], float, dict]:
+    """
+    Reconstruct an account from all transactions since inception.
+
+    The account is assumed to start with zero holdings and zero cash.
+    """
+    transactions = _load_transactions_through(
+        connection=connection,
+        account_id=int(account["id"]),
+        end_date=anchor_date,
+    )
+
+    if not transactions:
+        raise ValueError(
+            f"No broker transactions exist for {account['key']} "
+            f"on or before {anchor_date}."
+        )
+
+    quantities: dict[int, float] = {}
+    cash_value = 0.0
+
+    first_date = _normalize_date(
+        transactions[0]["booking_date"]
+    )
+
+    current_date = first_date
+
+    for transaction in transactions:
+        transaction_date = _normalize_date(
+            transaction["booking_date"]
+        )
+
+        if transaction_date > current_date:
+            _apply_corporate_actions_to_quantities(
+                connection=connection,
+                quantities=quantities,
+                start_date=current_date,
+                end_date=transaction_date,
+            )
+
+            current_date = transaction_date
+
+        instrument_id = transaction.get(
+            "instrument_id"
+        )
+
+        raw_quantity = transaction.get(
+            "quantity"
+        )
+
+        if (
+            instrument_id is not None
+            and raw_quantity is not None
+        ):
+            instrument_id = int(
+                instrument_id
+            )
+
+            quantities[instrument_id] = (
+                quantities.get(
+                    instrument_id,
+                    0.0,
+                )
+                + float(raw_quantity)
+            )
+
+        amount = transaction.get(
+            "amount"
+        )
+
+        if amount is not None:
+            cash_value += float(
+                amount
+            )
+
+    if current_date < anchor_date:
+        _apply_corporate_actions_to_quantities(
+            connection=connection,
+            quantities=quantities,
+            start_date=current_date,
+            end_date=anchor_date,
+        )
+
+    quantities = _remove_zero_quantities(
+        quantities
+    )
+
+    reconstruction_base = {
+        "id": None,
+        "date": first_date,
+        "source": "transactions_from_inception",
+        "note": (
+            "Reconstructed from all imported broker transactions "
+            "since account inception"
+        ),
+    }
+
+    return (
+        quantities,
+        cash_value,
+        reconstruction_base,
+    )
+
+
+def _reconstruct_from_snapshot(
+    connection,
+    account: dict,
+    anchor_date: date,
+) -> tuple[dict[int, float], float, dict]:
+    """Reconstruct an account from its latest statement snapshot."""
+    base_snapshot = _load_latest_statement_snapshot(
+        connection=connection,
+        account_id=int(account["id"]),
+        anchor_date=anchor_date,
+    )
+
+    base_date = _normalize_date(
+        base_snapshot["date"]
+    )
+
+    quantities = _load_snapshot_positions(
+        connection=connection,
+        snapshot_id=int(base_snapshot["id"]),
+    )
+
+    cash_value = float(
+        base_snapshot["cash_value"]
+        or 0.0
+    )
+
+    transactions = _load_transactions_between(
+        connection=connection,
+        account_id=int(account["id"]),
+        start_date=base_date,
+        end_date=anchor_date,
+    )
+
+    current_date = base_date
+
+    for transaction in transactions:
+        transaction_date = _normalize_date(
+            transaction["booking_date"]
+        )
+
+        if transaction_date > current_date:
+            _apply_corporate_actions_to_quantities(
+                connection=connection,
+                quantities=quantities,
+                start_date=current_date,
+                end_date=transaction_date,
+            )
+
+            current_date = transaction_date
+
+        instrument_id = transaction.get(
+            "instrument_id"
+        )
+
+        raw_quantity = transaction.get(
+            "quantity"
+        )
+
+        if (
+            instrument_id is not None
+            and raw_quantity is not None
+        ):
+            instrument_id = int(
+                instrument_id
+            )
+
+            quantities[instrument_id] = (
+                quantities.get(
+                    instrument_id,
+                    0.0,
+                )
+                + float(raw_quantity)
+            )
+
+        amount = transaction.get(
+            "amount"
+        )
+
+        if amount is not None:
+            cash_value += float(
+                amount
+            )
+
+    if current_date < anchor_date:
+        _apply_corporate_actions_to_quantities(
+            connection=connection,
+            quantities=quantities,
+            start_date=current_date,
+            end_date=anchor_date,
+        )
+
+    quantities = _remove_zero_quantities(
+        quantities
+    )
+
+    return (
+        quantities,
+        cash_value,
+        base_snapshot,
+    )
+
+
+def _reconstruct_pre_transfer_account(
+    connection,
+    account: dict,
+    anchor_date: date,
+) -> tuple[dict[int, float], float, dict]:
+    """Reconstruct the account immediately before the Baader transfer."""
+    mode = ACCOUNT_RECONSTRUCTION_MODES.get(
+        account["key"]
+    )
+
+    if mode is None:
+        raise ValueError(
+            f"No reconstruction mode is configured for "
+            f"{account['key']}."
+        )
+
+    if mode == "transactions_from_inception":
+        return _reconstruct_from_transactions(
+            connection=connection,
+            account=account,
+            anchor_date=anchor_date,
+        )
+
+    if mode == "snapshot_anchor":
+        return _reconstruct_from_snapshot(
+            connection=connection,
+            account=account,
+            anchor_date=anchor_date,
+        )
+
+    raise ValueError(
+        f"Unsupported reconstruction mode '{mode}' "
+        f"for account {account['key']}."
+    )
+
+
 def _ensure_transfer_instruments(
     connection,
     statement: TransferStatement,
 ) -> dict[str, dict]:
-    """
-    Create and resolve only instruments contained in the transfer statement.
-
-    Existing resolved mappings remain untouched. Only missing or unresolved
-    securities from the current transfer statement are sent to OpenFIGI.
-
-    Args:
-        connection: Active database connection.
-        statement: Parsed transfer statement.
-
-    Returns:
-        Dictionary of instruments keyed by ISIN.
-
-    Raises:
-        ValueError: If one or more instruments remain unresolved.
-    """
+    """Create and resolve instruments appearing in the transfer."""
     instruments = {}
 
     for position in statement.positions:
@@ -198,7 +762,7 @@ def _ensure_transfer_instruments(
     ]
 
     if unresolved:
-        results = resolve_isins(
+        resolved = resolve_isins(
             [
                 instrument["isin"]
                 for instrument in unresolved
@@ -206,10 +770,8 @@ def _ensure_transfer_instruments(
         )
 
         for instrument in unresolved:
-            isin = instrument["isin"]
-
-            candidates = results.get(
-                isin,
+            candidates = resolved.get(
+                instrument["isin"],
                 [],
             )
 
@@ -221,17 +783,12 @@ def _ensure_transfer_instruments(
             ticker = candidate.get(
                 "ticker"
             )
+
             exchange = candidate.get(
                 "exchCode"
             )
-            figi = candidate.get(
-                "figi"
-            )
 
-            if (
-                ticker is None
-                or exchange is None
-            ):
+            if ticker is None or exchange is None:
                 continue
 
             update_instrument_mapping(
@@ -239,7 +796,9 @@ def _ensure_transfer_instruments(
                 instrument_id=int(
                     instrument["id"]
                 ),
-                figi=figi,
+                figi=candidate.get(
+                    "figi"
+                ),
                 ticker=ticker,
                 exchange=exchange,
                 mic_code=None,
@@ -252,7 +811,7 @@ def _ensure_transfer_instruments(
                 mapping_status="auto_resolved",
             )
 
-    instruments = {
+    return {
         position.isin: _load_instrument(
             connection=connection,
             isin=position.isin,
@@ -260,117 +819,82 @@ def _ensure_transfer_instruments(
         for position in statement.positions
     }
 
-    unresolved_isins = [
-        isin
-        for isin, instrument in instruments.items()
-        if instrument["mapping_status"] not in {
-            "auto_resolved",
-            "confirmed",
-        }
-    ]
 
-    if unresolved_isins:
-        raise ValueError(
-            "The following transfer instruments could not be "
-            "resolved automatically: "
-            + ", ".join(
-                sorted(
-                    unresolved_isins
-                )
-            )
-            + ". Review their mappings before rerunning "
-            "the migration."
+def _merge_transfer_positions(
+    connection,
+    base_quantities: dict[int, float],
+    statement: TransferStatement,
+) -> tuple[dict[int, float], dict[int, float]]:
+    """Add exact Baader transfer quantities to existing holdings."""
+    transfer_instruments = _ensure_transfer_instruments(
+        connection=connection,
+        statement=statement,
+    )
+
+    combined = dict(
+        base_quantities
+    )
+
+    transfer_quantities = defaultdict(
+        float
+    )
+
+    for position in statement.positions:
+        instrument = transfer_instruments[
+            position.isin
+        ]
+
+        instrument_id = int(
+            instrument["id"]
         )
 
-    return instruments
+        transfer_quantity = float(
+            position.quantity
+        )
+
+        transfer_quantities[
+            instrument_id
+        ] += transfer_quantity
+
+        combined[
+            instrument_id
+        ] = (
+            combined.get(
+                instrument_id,
+                0.0,
+            )
+            + transfer_quantity
+        )
+
+    return (
+        combined,
+        dict(transfer_quantities),
+    )
 
 
 def _validate_price_age(
     price_date: date,
     anchor_date: date,
-    isin: str,
-    source: str,
+    identifier: str,
 ) -> None:
-    """
-    Validate that a historical price is sufficiently close to the anchor.
+    """Ensure a historical price is close enough to the anchor."""
+    age = (
+        anchor_date
+        - price_date
+    ).days
 
-    Args:
-        price_date: Actual historical price date.
-        anchor_date: Migration anchor date.
-        isin: ISIN or symbol being validated.
-        source: Human-readable price source.
-
-    Raises:
-        ValueError: If the price is too far from the anchor date.
-    """
-    price_age = abs(
-        (
-            anchor_date
-            - price_date
-        ).days
-    )
-
-    if price_age > MAX_PRICE_AGE_DAYS:
+    if age < 0 or age > MAX_PRICE_AGE_DAYS:
         raise ValueError(
-            f"Historical price for {isin} from {source} is "
-            f"{price_age} days away from {anchor_date}; "
-            f"maximum allowed age is "
-            f"{MAX_PRICE_AGE_DAYS} days."
+            f"Price for {identifier} is {age} days away "
+            f"from {anchor_date}."
         )
 
 
-def _normalize_price_date(
-    value,
-) -> date:
-    """
-    Normalize a market-data date value.
-
-    Args:
-        value: Date-like value returned by the market-data layer.
-
-    Returns:
-        Python date.
-    """
-    if isinstance(
-        value,
-        date,
-    ):
-        return value
-
-    value_text = str(
-        value
-    )
-
-    if " " in value_text:
-        value_text = value_text.split(
-            " ",
-            maxsplit=1,
-        )[0]
-
-    return date.fromisoformat(
-        value_text[:10]
-    )
-
-
-def _load_latest_yahoo_price_on_or_before(
+def _load_symbol_history(
     symbol: str,
     anchor_date: date,
 ) -> dict:
-    """
-    Load the latest Yahoo price on or before an anchor date.
-
-    Only prices inside the configured lookback window are considered.
-
-    Args:
-        symbol: Explicit Yahoo Finance symbol.
-        anchor_date: Requested historical date.
-
-    Returns:
-        Historical price information.
-
-    Raises:
-        ValueError: If no usable historical price exists.
-    """
+    """Load the latest Yahoo price on or before an anchor."""
     start_date = (
         anchor_date
         - timedelta(
@@ -387,24 +911,22 @@ def _load_latest_yahoo_price_on_or_before(
             end_date=anchor_date,
         )
 
-    except RuntimeError as exc:
+    except Exception as exc:
         raise ValueError(
-            f"No Yahoo historical prices found for "
-            f"{symbol} between {start_date} "
-            f"and {anchor_date}."
+            f"No Yahoo history for {symbol}."
         ) from exc
 
     if prices.empty:
         raise ValueError(
-            f"No Yahoo historical prices found for "
-            f"{symbol} between {start_date} "
-            f"and {anchor_date}."
+            f"No Yahoo history for {symbol}."
         )
 
     prices = prices.copy()
 
-    prices["date"] = prices["date"].apply(
-        _normalize_price_date
+    prices["date"] = prices[
+        "date"
+    ].apply(
+        _normalize_date
     )
 
     prices = prices[
@@ -415,7 +937,7 @@ def _load_latest_yahoo_price_on_or_before(
 
     if prices.empty:
         raise ValueError(
-            f"No Yahoo price for {symbol} exists "
+            f"No Yahoo price for {symbol} "
             f"on or before {anchor_date}."
         )
 
@@ -428,16 +950,400 @@ def _load_latest_yahoo_price_on_or_before(
     _validate_price_age(
         price_date=price_date,
         anchor_date=anchor_date,
-        isin=symbol,
-        source=symbol,
+        identifier=symbol,
     )
 
     return {
-        "price_date": price_date,
         "price": float(
             row["price"]
         ),
+        "price_date": price_date,
     }
+
+
+def _load_symbol_current_price(
+    symbol: str,
+) -> float:
+    """Load a current Yahoo price."""
+    return float(
+        get_latest_price(
+            ticker=None,
+            exchange=None,
+            price_lookup_key=symbol,
+        )
+    )
+
+
+def _test_explicit_symbol(
+    symbol: str,
+    anchor_date: date,
+) -> dict:
+    """Test historical and current Yahoo availability."""
+    result = {
+        "historical_ok": False,
+        "historical_message": "",
+        "current_ok": False,
+        "current_message": "",
+    }
+
+    try:
+        historical = _load_symbol_history(
+            symbol=symbol,
+            anchor_date=anchor_date,
+        )
+
+        result["historical_ok"] = True
+
+        result["historical_message"] = (
+            f"{historical['price_date']} "
+            f"@ {historical['price']:.4f}"
+        )
+
+    except Exception as exc:
+        result["historical_message"] = str(
+            exc
+        )
+
+    try:
+        current_price = _load_symbol_current_price(
+            symbol=symbol,
+        )
+
+        result["current_ok"] = True
+
+        result["current_message"] = (
+            f"{current_price:.4f}"
+        )
+
+    except Exception as exc:
+        result["current_message"] = str(
+            exc
+        )
+
+    return result
+
+
+def _test_normal_yahoo_mapping(
+    instrument: dict,
+    anchor_date: date,
+) -> dict:
+    """Test an instrument's normal Yahoo mapping."""
+    result = {
+        "symbol": None,
+        "mapping_ok": False,
+        "historical_ok": False,
+        "historical_message": "",
+        "current_ok": False,
+        "current_message": "",
+    }
+
+    try:
+        symbol = build_yahoo_symbol(
+            ticker=instrument["ticker"],
+            exchange=instrument["exchange"],
+            price_lookup_key=instrument["price_lookup_key"],
+        )
+
+    except Exception as exc:
+        message = str(
+            exc
+        )
+
+        result["historical_message"] = message
+        result["current_message"] = message
+
+        return result
+
+    result["symbol"] = symbol
+    result["mapping_ok"] = True
+
+    result.update(
+        _test_explicit_symbol(
+            symbol=symbol,
+            anchor_date=anchor_date,
+        )
+    )
+
+    return result
+
+
+def _find_working_candidate(
+    isin: str,
+    anchor_date: date,
+) -> tuple[dict | None, list[dict]]:
+    """Find the first usable alternate Yahoo listing."""
+    tested_candidates = []
+
+    for candidate in YAHOO_SYMBOL_CANDIDATES.get(
+        isin,
+        [],
+    ):
+        tested = _test_explicit_symbol(
+            symbol=candidate["symbol"],
+            anchor_date=anchor_date,
+        )
+
+        row = {
+            **candidate,
+            **tested,
+        }
+
+        tested_candidates.append(
+            row
+        )
+
+        if (
+            tested["historical_ok"]
+            and tested["current_ok"]
+        ):
+            return (
+                row,
+                tested_candidates,
+            )
+
+    return (
+        None,
+        tested_candidates,
+    )
+
+
+def _run_preflight(
+    connection,
+    instrument_ids: set[int],
+    anchor_date: date,
+) -> list[dict]:
+    """Check pricing for every final account position."""
+    results = []
+
+    for instrument_id in sorted(
+        instrument_ids
+    ):
+        instrument = _load_instrument_by_id(
+            connection=connection,
+            instrument_id=instrument_id,
+        )
+
+        row = {
+            "instrument_id": instrument_id,
+            "isin": instrument["isin"],
+            "name": instrument["name"],
+            "ticker": instrument["ticker"],
+            "exchange": instrument["exchange"],
+            "provider": str(
+                instrument["price_provider"]
+                or "yahoo"
+            ).lower(),
+            "mapping_status": str(
+                instrument["mapping_status"]
+                or "unresolved"
+            ),
+            "normal_symbol": None,
+            "normal_historical_ok": False,
+            "normal_historical_message": "",
+            "normal_current_ok": False,
+            "normal_current_message": "",
+            "candidate": None,
+            "candidate_tests": [],
+            "manual_override": (
+                instrument["isin"]
+                in MIGRATION_PRICE_OVERRIDES
+            ),
+            "resolution": None,
+            "blocking_issues": [],
+        }
+
+        if row["mapping_status"] not in {
+            "auto_resolved",
+            "confirmed",
+        }:
+            row["blocking_issues"].append(
+                "UNRESOLVED_MAPPING"
+            )
+
+            results.append(
+                row
+            )
+
+            continue
+
+        if row["provider"] != "yahoo":
+            row["blocking_issues"].append(
+                f"NON_YAHOO_PROVIDER:{row['provider']}"
+            )
+
+            results.append(
+                row
+            )
+
+            continue
+
+        normal = _test_normal_yahoo_mapping(
+            instrument=instrument,
+            anchor_date=anchor_date,
+        )
+
+        row["normal_symbol"] = normal[
+            "symbol"
+        ]
+
+        row["normal_historical_ok"] = normal[
+            "historical_ok"
+        ]
+
+        row["normal_historical_message"] = normal[
+            "historical_message"
+        ]
+
+        row["normal_current_ok"] = normal[
+            "current_ok"
+        ]
+
+        row["normal_current_message"] = normal[
+            "current_message"
+        ]
+
+        if (
+            normal["mapping_ok"]
+            and normal["historical_ok"]
+            and normal["current_ok"]
+        ):
+            row["resolution"] = "normal"
+
+            results.append(
+                row
+            )
+
+            continue
+
+        candidate, tests = _find_working_candidate(
+            isin=instrument["isin"],
+            anchor_date=anchor_date,
+        )
+
+        row["candidate_tests"] = tests
+
+        if candidate is not None:
+            row["candidate"] = candidate
+            row["resolution"] = "candidate"
+
+            results.append(
+                row
+            )
+
+            continue
+
+        if row["manual_override"]:
+            row["resolution"] = "manual_override"
+
+            results.append(
+                row
+            )
+
+            continue
+
+        if not normal["mapping_ok"]:
+            row["blocking_issues"].append(
+                "INVALID_YAHOO_MAPPING"
+            )
+
+        if not normal["historical_ok"]:
+            row["blocking_issues"].append(
+                "NO_HISTORICAL_YAHOO"
+            )
+
+        if not normal["current_ok"]:
+            row["blocking_issues"].append(
+                "NO_CURRENT_YAHOO"
+            )
+
+        results.append(
+            row
+        )
+
+    return results
+
+
+def _print_preflight_report(
+    results: list[dict],
+    anchor_date: date,
+) -> None:
+    """Print concise pricing preflight results."""
+    print()
+    print(
+        "=" * 120
+    )
+    print(
+        "SCALABLE MIGRATION PREFLIGHT"
+    )
+    print(
+        f"Historical anchor: {anchor_date:%d.%m.%Y}"
+    )
+    print(
+        "=" * 120
+    )
+
+    total = len(
+        results
+    )
+
+    normal_count = sum(
+        row["resolution"] == "normal"
+        for row in results
+    )
+
+    candidate_count = sum(
+        row["resolution"] == "candidate"
+        for row in results
+    )
+
+    override_count = sum(
+        row["resolution"] == "manual_override"
+        for row in results
+    )
+
+    blocked = [
+        row
+        for row in results
+        if row["blocking_issues"]
+    ]
+
+    print(
+        f"Positions:                    {total}"
+    )
+    print(
+        f"Normal Yahoo mapping:         {normal_count}"
+    )
+    print(
+        f"Alternate Yahoo candidate:    {candidate_count}"
+    )
+    print(
+        f"Migration-only override:      {override_count}"
+    )
+    print(
+        f"Still unresolved/problematic: {len(blocked)}"
+    )
+
+    if blocked:
+        print()
+        print(
+            "REMAINING PRICING PROBLEMS"
+        )
+
+        for row in blocked:
+            print(
+                f"{row['isin']} | "
+                f"{', '.join(row['blocking_issues'])}"
+            )
+
+
+def _preflight_has_blocking_problems(
+    results: list[dict],
+) -> bool:
+    """Return whether preflight found unresolved instruments."""
+    return any(
+        row["blocking_issues"]
+        for row in results
+    )
 
 
 def _load_fx_rate(
@@ -445,39 +1351,9 @@ def _load_fx_rate(
     account_currency: str,
     anchor_date: date,
 ) -> dict:
-    """
-    Load an FX rate converting quote currency to account currency.
-
-    Yahoo's direct pair is tried first. If unavailable, the reverse pair is
-    loaded and inverted.
-
-    Example:
-        CAD security in EUR account:
-
-        CADEUR=X -> use directly
-
-        or, if unavailable:
-
-        EURCAD=X -> use 1 / EURCAD
-
-    Args:
-        quote_currency: Currency of the security price.
-        account_currency: Destination account currency.
-        anchor_date: Migration anchor date.
-
-    Returns:
-        FX conversion details.
-
-    Raises:
-        ValueError: If no usable FX rate can be retrieved.
-    """
-    quote_currency = (
-        quote_currency.upper()
-    )
-
-    account_currency = (
-        account_currency.upper()
-    )
+    """Load an historical FX rate into account currency."""
+    quote_currency = quote_currency.upper()
+    account_currency = account_currency.upper()
 
     if quote_currency == account_currency:
         return {
@@ -493,20 +1369,16 @@ def _load_fx_rate(
     )
 
     try:
-        direct = (
-            _load_latest_yahoo_price_on_or_before(
-                symbol=direct_symbol,
-                anchor_date=anchor_date,
-            )
+        direct = _load_symbol_history(
+            symbol=direct_symbol,
+            anchor_date=anchor_date,
         )
 
         return {
             "rate": float(
                 direct["price"]
             ),
-            "price_date": direct[
-                "price_date"
-            ],
+            "price_date": direct["price_date"],
             "symbol": direct_symbol,
             "inverted": False,
         }
@@ -519,20 +1391,10 @@ def _load_fx_rate(
         f"{quote_currency}=X"
     )
 
-    try:
-        reverse = (
-            _load_latest_yahoo_price_on_or_before(
-                symbol=reverse_symbol,
-                anchor_date=anchor_date,
-            )
-        )
-
-    except ValueError as exc:
-        raise ValueError(
-            f"No historical FX rate could be retrieved "
-            f"for {quote_currency}->{account_currency} "
-            f"on or before {anchor_date}."
-        ) from exc
+    reverse = _load_symbol_history(
+        symbol=reverse_symbol,
+        anchor_date=anchor_date,
+    )
 
     reverse_rate = float(
         reverse["price"]
@@ -540,72 +1402,138 @@ def _load_fx_rate(
 
     if reverse_rate <= 0:
         raise ValueError(
-            f"Invalid reverse FX rate for "
-            f"{reverse_symbol}: {reverse_rate}."
+            f"Invalid FX rate for {reverse_symbol}: "
+            f"{reverse_rate}."
         )
 
     return {
-        "rate": (
-            1.0
-            / reverse_rate
-        ),
-        "price_date": reverse[
-            "price_date"
-        ],
+        "rate": 1.0 / reverse_rate,
+        "price_date": reverse["price_date"],
         "symbol": reverse_symbol,
         "inverted": True,
     }
 
 
-def _load_migration_override_price(
+def _convert_price(
+    price: float,
+    quote_currency: str,
+    account_currency: str,
+    price_date: date,
+) -> dict:
+    """Convert a price into account currency."""
+    fx = _load_fx_rate(
+        quote_currency=quote_currency,
+        account_currency=account_currency,
+        anchor_date=price_date,
+    )
+
+    return {
+        "price": (
+            float(price)
+            * float(fx["rate"])
+        ),
+        "currency": account_currency,
+        "fx_rate": float(
+            fx["rate"]
+        ),
+        "fx_date": fx["price_date"],
+        "fx_symbol": fx["symbol"],
+        "fx_inverted": fx["inverted"],
+    }
+
+
+def _load_candidate_price(
+    candidate: dict,
+    anchor_date: date,
+    account_currency: str,
+) -> dict:
+    """Load and convert an alternate Yahoo historical price."""
+    historical = _load_symbol_history(
+        symbol=candidate["symbol"],
+        anchor_date=anchor_date,
+    )
+
+    yahoo_price = float(
+        historical["price"]
+    )
+
+    historical_factor = float(
+        candidate.get(
+            "historical_price_factor",
+            1.0,
+        )
+    )
+
+    raw_price = (
+        yahoo_price
+        * historical_factor
+    )
+
+    converted = _convert_price(
+        price=raw_price,
+        quote_currency=candidate["quote_currency"],
+        account_currency=account_currency,
+        price_date=historical["price_date"],
+    )
+
+    source = (
+        f"migration-candidate:"
+        f"{candidate['symbol']}"
+    )
+
+    if historical_factor != 1.0:
+        source += (
+            f";historical-factor:"
+            f"{historical_factor:g}"
+        )
+
+    if converted["fx_symbol"] is not None:
+        source += (
+            f";fx:{converted['fx_symbol']}"
+        )
+
+        if converted["fx_inverted"]:
+            source += (
+                ":inverted"
+            )
+
+    return {
+        "price": converted["price"],
+        "price_date": historical["price_date"],
+        "currency": converted["currency"],
+        "source": source,
+        "quote_price": raw_price,
+        "quote_currency": candidate["quote_currency"],
+        "fx_rate": converted["fx_rate"],
+        "fx_date": converted["fx_date"],
+    }
+
+
+def _load_override_price(
     instrument: dict,
     anchor_date: date,
     account_currency: str,
-) -> dict | None:
-    """
-    Load and convert a migration-only historical price override.
-
-    An override can either use a Yahoo symbol or an explicitly supplied
-    historical price. Overrides are never written to security_prices.
-
-    Args:
-        instrument: Instrument database row.
-        anchor_date: Migration anchor date.
-        account_currency: Destination account currency.
-
-    Returns:
-        Converted historical price or None when no override exists.
-    """
-    override = MIGRATION_PRICE_OVERRIDES.get(
+) -> dict:
+    """Load a migration-only pricing override."""
+    override = MIGRATION_PRICE_OVERRIDES[
         instrument["isin"]
-    )
-
-    if override is None:
-        return None
+    ]
 
     quote_currency = str(
         override["quote_currency"]
     ).upper()
 
-    account_currency = (
-        account_currency.upper()
-    )
-
     if "fixed_price" in override:
-        security_price = {
-            "price": float(
-                override["fixed_price"]
-            ),
-            "price_date": override[
-                "price_date"
-            ],
-        }
+        raw_price = float(
+            override["fixed_price"]
+        )
 
-        price_source = str(
-            override.get(
-                "source",
-                "manual",
-            )
+        price_date = override[
+            "price_date"
+        ]
+
+        source = str(
+            override["source"]
         )
 
     else:
@@ -613,73 +1541,49 @@ def _load_migration_override_price(
             override["symbol"]
         )
 
-        security_price = (
-            _load_latest_yahoo_price_on_or_before(
-                symbol=symbol,
-                anchor_date=anchor_date,
-            )
+        historical = _load_symbol_history(
+            symbol=symbol,
+            anchor_date=anchor_date,
         )
 
-        price_source = (
+        raw_price = historical[
+            "price"
+        ]
+
+        price_date = historical[
+            "price_date"
+        ]
+
+        source = (
             f"migration:{symbol}"
         )
 
-    _validate_price_age(
-        price_date=security_price[
-            "price_date"
-        ],
-        anchor_date=anchor_date,
-        isin=instrument["isin"],
-        source=price_source,
-    )
-
-    fx = _load_fx_rate(
+    converted = _convert_price(
+        price=raw_price,
         quote_currency=quote_currency,
         account_currency=account_currency,
-        anchor_date=anchor_date,
+        price_date=price_date,
     )
 
-    converted_price = (
-        float(
-            security_price["price"]
-        )
-        * float(
-            fx["rate"]
-        )
-    )
-
-    if fx["symbol"] is None:
-        source = price_source
-    else:
-        inversion = (
-            ":inverted"
-            if fx["inverted"]
-            else ""
+    if converted["fx_symbol"] is not None:
+        source += (
+            f";fx:{converted['fx_symbol']}"
         )
 
-        source = (
-            f"{price_source};"
-            f"fx:{fx['symbol']}"
-            f"{inversion}"
-        )
+        if converted["fx_inverted"]:
+            source += (
+                ":inverted"
+            )
 
     return {
-        "price_date": security_price[
-            "price_date"
-        ],
-        "price": converted_price,
-        "currency": account_currency,
+        "price": converted["price"],
+        "price_date": price_date,
+        "currency": converted["currency"],
         "source": source,
-        "quote_price": float(
-            security_price["price"]
-        ),
+        "quote_price": raw_price,
         "quote_currency": quote_currency,
-        "fx_rate": float(
-            fx["rate"]
-        ),
-        "fx_date": fx[
-            "price_date"
-        ],
+        "fx_rate": converted["fx_rate"],
+        "fx_date": converted["fx_date"],
     }
 
 
@@ -688,44 +1592,26 @@ def _load_cached_suitable_price(
     instrument_id: int,
     anchor_date: date,
 ) -> dict | None:
-    """
-    Load a cached historical price when sufficiently close to the anchor.
-
-    Args:
-        connection: Active database connection.
-        instrument_id: Instrument database ID.
-        anchor_date: Migration anchor date.
-
-    Returns:
-        Cached price or None.
-    """
-    price = (
-        load_cached_price_on_or_before(
-            connection=connection,
-            instrument_id=instrument_id,
-            target_date=anchor_date,
-        )
+    """Load a cached price sufficiently close to the anchor."""
+    price = load_cached_price_on_or_before(
+        connection=connection,
+        instrument_id=instrument_id,
+        target_date=anchor_date,
     )
 
     if price is None:
         return None
 
-    price_date = (
-        _normalize_price_date(
-            price["price_date"]
-        )
+    price_date = _normalize_date(
+        price["price_date"]
     )
 
-    price_age = (
+    age = (
         anchor_date
         - price_date
     ).days
 
-    if (
-        price_age < 0
-        or price_age
-        > MAX_PRICE_AGE_DAYS
-    ):
+    if age < 0 or age > MAX_PRICE_AGE_DAYS:
         return None
 
     return {
@@ -734,73 +1620,12 @@ def _load_cached_suitable_price(
     }
 
 
-def _fetch_and_cache_regular_price(
+def _fetch_normal_price(
     connection,
     instrument: dict,
     anchor_date: date,
 ) -> dict:
-    """
-    Fetch a historical price using the normal configured mapping.
-
-    Normal provider prices are cached because they belong to the instrument's
-    permanent market-data mapping.
-
-    Args:
-        connection: Active database connection.
-        instrument: Instrument database row.
-        anchor_date: Migration anchor date.
-
-    Returns:
-        Historical price information.
-
-    Raises:
-        ValueError: If the provider or mapping cannot supply a price.
-    """
-    provider = str(
-        instrument[
-            "price_provider"
-        ]
-        or "yahoo"
-    ).lower()
-
-    if provider != "yahoo":
-        raise ValueError(
-            f"No suitable cached historical price exists "
-            f"for {instrument['isin']} "
-            f"({instrument['name']}). "
-            f"Provider '{provider}' does not support "
-            f"historical migration-price retrieval."
-        )
-
-    if instrument[
-        "mapping_status"
-    ] not in {
-        "auto_resolved",
-        "confirmed",
-    }:
-        raise ValueError(
-            f"Instrument {instrument['isin']} "
-            f"is not resolved for market-data retrieval."
-        )
-
-    if (
-        instrument[
-            "price_lookup_key"
-        ] is None
-        and (
-            instrument[
-                "ticker"
-            ] is None
-            or instrument[
-                "exchange"
-            ] is None
-        )
-    ):
-        raise ValueError(
-            f"Instrument {instrument['isin']} "
-            f"has no usable Yahoo market-data mapping."
-        )
-
+    """Fetch and cache normal Yahoo history."""
     start_date = (
         anchor_date
         - timedelta(
@@ -808,290 +1633,492 @@ def _fetch_and_cache_regular_price(
         )
     )
 
-    try:
-        cache_price_history(
-            connection=connection,
-            instrument_id=int(
-                instrument["id"]
-            ),
-            ticker=instrument["ticker"],
-            exchange=instrument["exchange"],
-            price_lookup_key=instrument["price_lookup_key"],
-            start_date=start_date,
-            end_date=anchor_date,
-            currency=(
-                    instrument["currency"]
-                    or "EUR"
-            ),
-        )
+    cache_price_history(
+        connection=connection,
+        instrument_id=int(
+            instrument["id"]
+        ),
+        ticker=instrument["ticker"],
+        exchange=instrument["exchange"],
+        price_lookup_key=instrument["price_lookup_key"],
+        start_date=start_date,
+        end_date=anchor_date,
+        currency=(
+            instrument["currency"]
+            or "EUR"
+        ),
+    )
 
-    except ValueError as exc:
-        raise ValueError(
-            f"Unable to build Yahoo symbol for "
-            f"{instrument['isin']} "
-            f"({instrument['name']}). "
-            f"Ticker={instrument['ticker']}, "
-            f"exchange={instrument['exchange']}, "
-            f"price_lookup_key={instrument['price_lookup_key']}. "
-            f"Add a migration-only price override for this "
-            f"instrument. Original error: {exc}"
-        ) from exc
-
-    price = (
-        _load_cached_suitable_price(
-            connection=connection,
-            instrument_id=int(
-                instrument["id"]
-            ),
-            anchor_date=anchor_date,
-        )
+    price = _load_cached_suitable_price(
+        connection=connection,
+        instrument_id=int(
+            instrument["id"]
+        ),
+        anchor_date=anchor_date,
     )
 
     if price is None:
         raise ValueError(
-            f"No historical price could be retrieved "
-            f"for {instrument['isin']} "
-            f"({instrument['name']}) "
-            f"on or before {anchor_date}."
+            f"No historical price for "
+            f"{instrument['isin']}."
         )
 
     return price
 
 
-def _load_position_price(
+def _price_instrument(
     connection,
     instrument: dict,
+    preflight: dict,
     anchor_date: date,
     account_currency: str,
 ) -> dict:
-    """
-    Load the historical migration price for one position.
+    """Load a migration price for one instrument."""
+    resolution = preflight[
+        "resolution"
+    ]
 
-    Migration overrides take precedence because their canonical Yahoo mapping
-    is known not to provide suitable historical data.
+    if resolution == "candidate":
+        return _load_candidate_price(
+            candidate=preflight["candidate"],
+            anchor_date=anchor_date,
+            account_currency=account_currency,
+        )
 
-    Args:
-        connection: Active database connection.
-        instrument: Instrument database row.
-        anchor_date: Migration anchor date.
-        account_currency: Destination account currency.
-
-    Returns:
-        Historical migration price.
-    """
-    override_price = (
-        _load_migration_override_price(
+    if resolution == "manual_override":
+        return _load_override_price(
             instrument=instrument,
             anchor_date=anchor_date,
-            account_currency=(
-                account_currency
-            ),
+            account_currency=account_currency,
         )
+
+    if resolution != "normal":
+        raise ValueError(
+            f"No pricing resolution for "
+            f"{instrument['isin']}."
+        )
+
+    cached = _load_cached_suitable_price(
+        connection=connection,
+        instrument_id=int(
+            instrument["id"]
+        ),
+        anchor_date=anchor_date,
     )
 
-    if override_price is not None:
-        return override_price
+    if cached is not None:
+        return cached
 
-    cached_price = (
-        _load_cached_suitable_price(
-            connection=connection,
-            instrument_id=int(
-                instrument["id"]
-            ),
-            anchor_date=anchor_date,
-        )
+    return _fetch_normal_price(
+        connection=connection,
+        instrument=instrument,
+        anchor_date=anchor_date,
     )
 
-    if cached_price is not None:
-        return cached_price
+
+def _quantity_provenance(
+    existing_quantity: float,
+    transfer_quantity: float,
+) -> str:
+    """Classify where a migration quantity came from."""
+    has_existing = (
+        abs(existing_quantity)
+        > QUANTITY_EPSILON
+    )
+
+    has_transfer = (
+        abs(transfer_quantity)
+        > QUANTITY_EPSILON
+    )
+
+    if has_existing and has_transfer:
+        return "mixed"
+
+    if has_existing:
+        return "transaction_derived"
+
+    if has_transfer:
+        return "transfer_exact"
+
+    return "unknown"
+
+
+def _future_split_diagnostic(
+    isin: str,
+    anchor_date: date,
+) -> tuple[float, list[str]]:
+    """
+    Return known post-anchor split multiplier and descriptions.
+
+    This is diagnostic only and does not modify the migration quantity.
+    """
+    actions = get_corporate_actions(
+        isin=isin,
+        start_date=anchor_date,
+        end_date=None,
+    )
+
+    multiplier = 1.0
+    descriptions = []
+
+    for action in actions:
+        if action["type"] != "split":
+            continue
+
+        ratio = float(
+            action["ratio"]
+        )
+
+        multiplier *= ratio
+
+        descriptions.append(
+            f"{action['date']}: {ratio:g}:1"
+        )
 
     return (
-        _fetch_and_cache_regular_price(
-            connection=connection,
-            instrument=instrument,
-            anchor_date=anchor_date,
-        )
+        multiplier,
+        descriptions,
     )
 
 
-def _prepare_positions(
+def _prepare_full_snapshot_positions(
     connection,
-    statement: TransferStatement,
+    account: dict,
+    quantities: dict[int, float],
+    transfer_quantities: dict[int, float],
+    preflight_results: list[dict],
     anchor_date: date,
     account_currency: str,
 ) -> list[dict]:
-    """
-    Resolve and value all positions from the transfer statement.
+    """Value and annotate every reconstructed account position."""
+    preflight_by_id = {
+        row["instrument_id"]: row
+        for row in preflight_results
+    }
 
-    Args:
-        connection: Active database connection.
-        statement: Parsed Baader transfer statement.
-        anchor_date: Migration anchor date.
-        account_currency: Destination account currency.
-
-    Returns:
-        Prepared snapshot-position rows.
-    """
-    instruments = (
-        _ensure_transfer_instruments(
+    quantity_transaction_counts = (
+        _count_quantity_transactions_through(
             connection=connection,
-            statement=statement,
+            account_id=int(
+                account["id"]
+            ),
+            end_date=anchor_date,
         )
     )
 
-    prepared = []
+    positions = []
 
-    for position in statement.positions:
-        instrument = instruments[
-            position.isin
-        ]
-
-        price = (
-            _load_position_price(
-                connection=connection,
-                instrument=instrument,
-                anchor_date=anchor_date,
-                account_currency=(
-                    account_currency
-                ),
-            )
+    for instrument_id, quantity in sorted(
+        quantities.items()
+    ):
+        instrument = _load_instrument_by_id(
+            connection=connection,
+            instrument_id=instrument_id,
         )
 
-        statement_price = float(
+        price = _price_instrument(
+            connection=connection,
+            instrument=instrument,
+            preflight=preflight_by_id[
+                instrument_id
+            ],
+            anchor_date=anchor_date,
+            account_currency=account_currency,
+        )
+
+        unit_price = float(
             price["price"]
         )
 
-        market_value = (
-            position.quantity
-            * statement_price
+        transfer_quantity = float(
+            transfer_quantities.get(
+                instrument_id,
+                0.0,
+            )
         )
 
-        prepared.append(
+        existing_quantity = (
+            quantity
+            - transfer_quantity
+        )
+
+        quantity_transaction_count = (
+            quantity_transaction_counts.get(
+                instrument_id,
+                0,
+            )
+        )
+
+        estimated_rounding_bound = (
+            quantity_transaction_count
+            * TRANSACTION_QUANTITY_HALF_STEP
+        )
+
+        provenance = _quantity_provenance(
+            existing_quantity=existing_quantity,
+            transfer_quantity=transfer_quantity,
+        )
+
+        (
+            future_split_multiplier,
+            future_splits,
+        ) = _future_split_diagnostic(
+            isin=instrument["isin"],
+            anchor_date=anchor_date,
+        )
+
+        positions.append(
             {
-                "instrument_id": int(
-                    instrument["id"]
-                ),
-                "isin": position.isin,
-                "name": position.name,
-                "quantity": (
-                    position.quantity
-                ),
-                "statement_price": (
-                    statement_price
-                ),
+                "instrument_id": instrument_id,
+                "isin": instrument["isin"],
+                "name": instrument["name"],
+                "quantity": quantity,
+                "existing_quantity": existing_quantity,
+                "transfer_quantity": transfer_quantity,
+                "quantity_provenance": provenance,
+                "quantity_transaction_count": quantity_transaction_count,
+                "estimated_rounding_bound": estimated_rounding_bound,
+                "future_split_multiplier": future_split_multiplier,
+                "future_splits": future_splits,
+                "statement_price": unit_price,
                 "market_value": (
-                    market_value
+                    quantity
+                    * unit_price
                 ),
-                "currency": (
-                    price["currency"]
-                    or account_currency
+                "currency": price.get(
+                    "currency",
+                    account_currency,
                 ),
-                "price_date": (
-                    price["price_date"]
+                "price_date": price["price_date"],
+                "price_source": price.get(
+                    "source",
+                    "yahoo",
                 ),
-                "price_source": (
-                    price["source"]
+                "quote_price": price.get(
+                    "quote_price"
                 ),
-                "quote_price": (
-                    price.get(
-                        "quote_price"
-                    )
+                "quote_currency": price.get(
+                    "quote_currency"
                 ),
-                "quote_currency": (
-                    price.get(
-                        "quote_currency"
-                    )
+                "fx_rate": price.get(
+                    "fx_rate"
                 ),
-                "fx_rate": (
-                    price.get(
-                        "fx_rate"
-                    )
-                ),
-                "fx_date": (
-                    price.get(
-                        "fx_date"
-                    )
+                "fx_date": price.get(
+                    "fx_date"
                 ),
             }
         )
 
-    return prepared
+    return positions
 
 
-def _print_report(
-    account: dict,
-    anchor_date: date,
+def _print_quantity_reconciliation_report(
     positions: list[dict],
 ) -> None:
-    """
-    Print the migration preview.
+    """Print quantity provenance and rounding diagnostics."""
+    print()
+    print(
+        "=" * 120
+    )
+    print(
+        "QUANTITY RECONCILIATION NOTES"
+    )
+    print(
+        "=" * 120
+    )
 
-    Args:
-        account: Destination account.
-        anchor_date: Migration anchor date.
-        positions: Prepared positions.
-    """
-    total_value = sum(
+    print(
+        "Baader transfer quantities are treated as exact."
+    )
+
+    print(
+        "Pre-existing scalable_broker quantities are reconstructed "
+        "from monthly transaction movements."
+    )
+
+    print(
+        "The monthly documents observed so far report transaction "
+        f"quantities to {TRANSACTION_QUANTITY_DECIMAL_PLACES} decimal places."
+    )
+
+    print(
+        "The rounding ranges below are diagnostics only. "
+        "They do not alter the stored migration quantities."
+    )
+
+    print()
+
+    uncertain_positions = [
+        position
+        for position in positions
+        if (
+            position[
+                "quantity_transaction_count"
+            ] > 0
+        )
+    ]
+
+    if not uncertain_positions:
+        print(
+            "No transaction-derived quantities in this migration."
+        )
+
+        return
+
+    for position in uncertain_positions:
+        print(
+            f"{position['isin']} | "
+            f"{position['quantity_provenance']} | "
+            f"existing={position['existing_quantity']:.6f} | "
+            f"transfer={position['transfer_quantity']:.6f} | "
+            f"total={position['quantity']:.6f}"
+        )
+
+        print(
+            f"  quantity transactions: "
+            f"{position['quantity_transaction_count']}"
+        )
+
+        print(
+            f"  estimated pre-split rounding bound: "
+            f"±{position['estimated_rounding_bound']:.6f} shares"
+        )
+
+        if (
+            position[
+                "future_split_multiplier"
+            ] != 1.0
+        ):
+            amplified_bound = (
+                position[
+                    "estimated_rounding_bound"
+                ]
+                * position[
+                    "future_split_multiplier"
+                ]
+            )
+
+            print(
+                f"  known later split(s): "
+                f"{', '.join(position['future_splits'])}"
+            )
+
+            print(
+                f"  equivalent post-split rounding bound: "
+                f"±{amplified_bound:.6f} shares"
+            )
+
+        print()
+
+
+def _print_reconstruction_report(
+    account: dict,
+    reconstruction_base: dict,
+    cash_value: float,
+    positions: list[dict],
+    anchor_date: date,
+) -> None:
+    """Print the complete reconstructed account state."""
+    securities_value = sum(
         position["market_value"]
         for position in positions
     )
 
-    account_currency = (
+    total_value = (
+        securities_value
+        + cash_value
+    )
+
+    account_currency = str(
         account["currency"]
         or "EUR"
     )
 
     print()
     print(
-        f"Destination account: "
-        f"{account['key']} "
-        f"({account['name']})"
+        "=" * 120
+    )
+    print(
+        "FULL ACCOUNT MIGRATION VALUATION"
+    )
+    print(
+        "=" * 120
     )
 
     print(
-        f"Opening anchor:      "
-        f"{anchor_date:%d.%m.%Y}"
+        f"Account:               "
+        f"{account['key']}"
     )
 
     print(
-        f"Positions:           "
+        f"Reconstruction base:   "
+        f"{reconstruction_base['source']}"
+    )
+
+    print(
+        f"Reconstruction start:  "
+        f"{reconstruction_base['date']}"
+    )
+
+    print(
+        f"Migration anchor:      "
+        f"{anchor_date}"
+    )
+
+    print(
+        f"Positions:             "
         f"{len(positions)}"
     )
 
     print(
-        f"Securities value:    "
+        f"Securities value:      "
+        f"{securities_value:,.2f} "
+        f"{account_currency}"
+    )
+
+    print(
+        f"Cash value:            "
+        f"{cash_value:,.2f} "
+        f"{account_currency}"
+    )
+
+    print(
+        f"Total account value:   "
         f"{total_value:,.2f} "
         f"{account_currency}"
     )
 
     print()
+    print(
+        "POSITIONS"
+    )
+    print()
 
     for position in positions:
         print(
             f"{position['isin']} | "
-            f"{position['quantity']:>10.3f} | "
-            f"{position['statement_price']:>10.4f} | "
-            f"{position['market_value']:>10.2f} | "
-            f"{position['price_date']} | "
+            f"existing={position['existing_quantity']:>10.4f} | "
+            f"transfer={position['transfer_quantity']:>10.4f} | "
+            f"total={position['quantity']:>10.4f} | "
+            f"price={position['statement_price']:>11.4f} | "
+            f"value={position['market_value']:>11.2f} | "
+            f"{position['quantity_provenance']} | "
             f"{position['price_source']} | "
             f"{position['name']}"
         )
 
-        if (
-            position[
-                "quote_currency"
-            ]
-            is not None
-        ):
+        if position["quote_currency"] is not None:
             print(
-                f"  override quote: "
+                f"  source quote: "
                 f"{position['quote_price']:.4f} "
                 f"{position['quote_currency']} | "
-                f"FX: "
-                f"{position['fx_rate']:.8f} | "
-                f"FX date: "
-                f"{position['fx_date']}"
+                f"FX: {position['fx_rate']:.8f} | "
+                f"FX date: {position['fx_date']}"
             )
+
+    _print_quantity_reconciliation_report(
+        positions=positions,
+    )
 
 
 def _existing_snapshot_id(
@@ -1099,17 +2126,7 @@ def _existing_snapshot_id(
     account_id: int,
     anchor_date: date,
 ) -> int | None:
-    """
-    Return an existing reconstructed snapshot ID.
-
-    Args:
-        connection: Active database connection.
-        account_id: Account database ID.
-        anchor_date: Snapshot date.
-
-    Returns:
-        Snapshot ID or None.
-    """
+    """Return an existing reconstructed snapshot ID."""
     value = connection.execute(
         text(
             """
@@ -1122,9 +2139,7 @@ def _existing_snapshot_id(
         ),
         {
             "account_id": account_id,
-            "date": (
-                anchor_date.isoformat()
-            ),
+            "date": anchor_date.isoformat(),
             "source": SNAPSHOT_SOURCE,
         },
     ).scalar_one_or_none()
@@ -1141,18 +2156,16 @@ def _delete_snapshot(
     connection,
     snapshot_id: int,
 ) -> None:
-    """
-    Delete a reconstructed snapshot and its positions.
+    """Delete an existing reconstructed snapshot."""
+    snapshot_fk = _get_snapshot_position_fk_column(
+        connection
+    )
 
-    Args:
-        connection: Active database connection.
-        snapshot_id: Snapshot database ID.
-    """
     connection.execute(
         text(
-            """
+            f"""
             DELETE FROM broker_snapshot_positions
-            WHERE broker_snapshot_id = :snapshot_id
+            WHERE {snapshot_fk} = :snapshot_id
             """
         ),
         {
@@ -1175,28 +2188,29 @@ def _delete_snapshot(
 
 def _insert_snapshot(
     connection,
-    account_id: int,
+    account: dict,
     anchor_date: date,
+    cash_value: float,
     positions: list[dict],
+    reconstruction_base: dict,
 ) -> int:
-    """
-    Insert the reconstructed opening snapshot.
-
-    Args:
-        connection: Active database connection.
-        account_id: Destination account ID.
-        anchor_date: Snapshot date.
-        positions: Prepared snapshot positions.
-
-    Returns:
-        Created broker snapshot ID.
-
-    Raises:
-        RuntimeError: If the snapshot row cannot be created.
-    """
+    """Insert the reconstructed full-account migration snapshot."""
     securities_value = sum(
         position["market_value"]
         for position in positions
+    )
+
+    total_value = (
+        securities_value
+        + cash_value
+    )
+
+    note = (
+        f"{SNAPSHOT_NOTE}; "
+        f"reconstruction={reconstruction_base['source']}; "
+        f"start={reconstruction_base['date']}; "
+        f"transaction_quantity_precision="
+        f"{TRANSACTION_QUANTITY_DECIMAL_PLACES}dp"
     )
 
     result = connection.execute(
@@ -1217,7 +2231,7 @@ def _insert_snapshot(
                 NULL,
                 :date,
                 :securities_value,
-                0.0,
+                :cash_value,
                 :total_value,
                 :source,
                 :note
@@ -1225,37 +2239,37 @@ def _insert_snapshot(
             """
         ),
         {
-            "account_id": account_id,
-            "date": (
-                anchor_date.isoformat()
+            "account_id": int(
+                account["id"]
             ),
-            "securities_value": (
-                securities_value
-            ),
-            "total_value": (
-                securities_value
-            ),
+            "date": anchor_date.isoformat(),
+            "securities_value": securities_value,
+            "cash_value": cash_value,
+            "total_value": total_value,
             "source": SNAPSHOT_SOURCE,
-            "note": SNAPSHOT_NOTE,
+            "note": note,
         },
     )
 
     if result.lastrowid is None:
         raise RuntimeError(
-            "Unable to create reconstructed "
-            "broker snapshot."
+            "Unable to create reconstructed snapshot."
         )
 
     snapshot_id = int(
         result.lastrowid
     )
 
+    snapshot_fk = _get_snapshot_position_fk_column(
+        connection
+    )
+
     for position in positions:
         connection.execute(
             text(
-                """
+                f"""
                 INSERT INTO broker_snapshot_positions (
-                    broker_snapshot_id,
+                    {snapshot_fk},
                     instrument_id,
                     quantity,
                     statement_price,
@@ -1263,7 +2277,7 @@ def _insert_snapshot(
                     currency
                 )
                 VALUES (
-                    :broker_snapshot_id,
+                    :snapshot_id,
                     :instrument_id,
                     :quantity,
                     :statement_price,
@@ -1273,34 +2287,22 @@ def _insert_snapshot(
                 """
             ),
             {
-                "broker_snapshot_id": (
-                    snapshot_id
-                ),
-                "instrument_id": (
-                    position[
-                        "instrument_id"
-                    ]
-                ),
-                "quantity": (
-                    position[
-                        "quantity"
-                    ]
-                ),
-                "statement_price": (
-                    position[
-                        "statement_price"
-                    ]
-                ),
-                "market_value": (
-                    position[
-                        "market_value"
-                    ]
-                ),
-                "currency": (
-                    position[
-                        "currency"
-                    ]
-                ),
+                "snapshot_id": snapshot_id,
+                "instrument_id": position[
+                    "instrument_id"
+                ],
+                "quantity": position[
+                    "quantity"
+                ],
+                "statement_price": position[
+                    "statement_price"
+                ],
+                "market_value": position[
+                    "market_value"
+                ],
+                "currency": position[
+                    "currency"
+                ],
             },
         )
 
@@ -1314,23 +2316,9 @@ def migrate(
     replace: bool,
     anchor_date: date | None,
 ) -> None:
-    """
-    Preview or apply a Scalable/Baader migration anchor.
-
-    Dry-run mode rolls back every database change, including temporary
-    instrument creation, OpenFIGI mappings and downloaded market prices.
-
-    Args:
-        pdf_path: Transfer statement PDF.
-        account_key: Destination account key.
-        apply: Whether to persist the migration.
-        replace: Whether an existing reconstructed snapshot may be replaced.
-        anchor_date: Optional explicit anchor date.
-    """
-    statement = (
-        extract_transfer_statement(
-            pdf_path
-        )
+    """Build a complete Scalable/Baader migration snapshot."""
+    statement = extract_transfer_statement(
+        pdf_path
     )
 
     effective_anchor_date = (
@@ -1338,13 +2326,8 @@ def migrate(
         or statement.transfer_date
     )
 
-    connection = (
-        engine.connect()
-    )
-
-    transaction = (
-        connection.begin()
-    )
+    connection = engine.connect()
+    transaction = connection.begin()
 
     try:
         account = _load_account(
@@ -1352,42 +2335,80 @@ def migrate(
             account_key=account_key,
         )
 
+        (
+            base_quantities,
+            cash_value,
+            reconstruction_base,
+        ) = _reconstruct_pre_transfer_account(
+            connection=connection,
+            account=account,
+            anchor_date=effective_anchor_date,
+        )
+
+        (
+            combined_quantities,
+            transfer_quantities,
+        ) = _merge_transfer_positions(
+            connection=connection,
+            base_quantities=base_quantities,
+            statement=statement,
+        )
+
+        preflight = _run_preflight(
+            connection=connection,
+            instrument_ids=set(
+                combined_quantities
+            ),
+            anchor_date=effective_anchor_date,
+        )
+
+        _print_preflight_report(
+            results=preflight,
+            anchor_date=effective_anchor_date,
+        )
+
+        if _preflight_has_blocking_problems(
+            preflight
+        ):
+            transaction.rollback()
+
+            print()
+            print(
+                "Migration stopped. "
+                "No database changes were persisted."
+            )
+
+            return
+
         account_currency = str(
             account["currency"]
             or "EUR"
         )
 
-        positions = (
-            _prepare_positions(
-                connection=connection,
-                statement=statement,
-                anchor_date=(
-                    effective_anchor_date
-                ),
-                account_currency=(
-                    account_currency
-                ),
-            )
-        )
-
-        _print_report(
+        positions = _prepare_full_snapshot_positions(
+            connection=connection,
             account=account,
-            anchor_date=(
-                effective_anchor_date
-            ),
-            positions=positions,
+            quantities=combined_quantities,
+            transfer_quantities=transfer_quantities,
+            preflight_results=preflight,
+            anchor_date=effective_anchor_date,
+            account_currency=account_currency,
         )
 
-        existing_snapshot_id = (
-            _existing_snapshot_id(
-                connection=connection,
-                account_id=int(
-                    account["id"]
-                ),
-                anchor_date=(
-                    effective_anchor_date
-                ),
-            )
+        _print_reconstruction_report(
+            account=account,
+            reconstruction_base=reconstruction_base,
+            cash_value=cash_value,
+            positions=positions,
+            anchor_date=effective_anchor_date,
+        )
+
+        existing_snapshot_id = _existing_snapshot_id(
+            connection=connection,
+            account_id=int(
+                account["id"]
+            ),
+            anchor_date=effective_anchor_date,
         )
 
         if not apply:
@@ -1401,35 +2422,25 @@ def migrate(
 
             return
 
-        if (
-            existing_snapshot_id
-            is not None
-        ):
+        if existing_snapshot_id is not None:
             if not replace:
                 raise ValueError(
-                    "A reconstructed snapshot already "
-                    "exists for this account/date. "
-                    "Use --replace to recreate it."
+                    "A reconstructed snapshot already exists "
+                    "for this account/date. Use --replace."
                 )
 
             _delete_snapshot(
                 connection=connection,
-                snapshot_id=(
-                    existing_snapshot_id
-                ),
+                snapshot_id=existing_snapshot_id,
             )
 
-        snapshot_id = (
-            _insert_snapshot(
-                connection=connection,
-                account_id=int(
-                    account["id"]
-                ),
-                anchor_date=(
-                    effective_anchor_date
-                ),
-                positions=positions,
-            )
+        snapshot_id = _insert_snapshot(
+            connection=connection,
+            account=account,
+            anchor_date=effective_anchor_date,
+            cash_value=cash_value,
+            positions=positions,
+            reconstruction_base=reconstruction_base,
         )
 
         transaction.commit()
@@ -1453,70 +2464,47 @@ def migrate(
 def _parse_iso_date(
     value: str,
 ) -> date:
-    """
-    Parse a YYYY-MM-DD command-line date.
-
-    Args:
-        value: ISO date text.
-
-    Returns:
-        Parsed date.
-    """
+    """Parse a YYYY-MM-DD command-line date."""
     return date.fromisoformat(
         value
     )
 
 
 def main() -> None:
-    """Parse command-line arguments and run the migration."""
+    """Run the migration CLI."""
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
         "pdf",
         type=Path,
-        help=(
-            "Path to the Baader "
-            "transfer PDF."
-        ),
+        help="Path to the Baader transfer PDF.",
     )
 
     parser.add_argument(
         "--account",
         required=True,
-        help=(
-            "Destination account key "
-            "from accounts.yaml / "
-            "accounts table."
-        ),
+        help="Destination account key.",
     )
 
     parser.add_argument(
         "--anchor-date",
         type=_parse_iso_date,
         default=None,
-        help=(
-            "Optional opening anchor "
-            "date in YYYY-MM-DD format."
-        ),
+        help="Optional YYYY-MM-DD migration anchor.",
     )
 
     parser.add_argument(
         "--apply",
         action="store_true",
-        help=(
-            "Write the reconstructed "
-            "snapshot. Without this flag "
-            "the script is a dry run."
-        ),
+        help="Persist the reconstructed snapshot.",
     )
 
     parser.add_argument(
         "--replace",
         action="store_true",
         help=(
-            "Replace an existing "
-            "reconstructed snapshot for "
-            "the same account/date."
+            "Replace an existing reconstructed snapshot "
+            "for the same account/date."
         ),
     )
 
