@@ -28,6 +28,7 @@ TRANSACTION_TYPES = {
     "US Withholding Tax": ("tax", "us_withholding"),
     "Corporate Action Distributions": ("distribution", None),
     "Capital gains tax deducted or refunded on client level": ("tax", "capital_gains"),
+    "Vorabpauschale": ("tax", "vorabpauschale"),
 }
 
 INSTRUMENT_QUANTITY_TYPES = {
@@ -68,16 +69,24 @@ def _parse_quantity(value: str) -> float:
     return float(value.replace(",", ""))
 
 
-def _classify_transaction(description: str) -> tuple[str, str | None]:
+def _classify_transaction(
+    description: str,
+    amount: float,
+) -> tuple[str, str | None]:
     """
     Map a statement description to transaction type and subtype.
 
     Args:
         description: Transaction description from the statement.
+        amount: Signed transaction amount.
 
     Returns:
         Transaction type and optional subtype.
     """
+    if description == "Cash transfer":
+        transaction_type = "deposit" if amount > 0 else "withdrawal"
+        return transaction_type, "internal_transfer_candidate"
+
     return TRANSACTION_TYPES.get(description, ("other", None))
 
 
@@ -166,7 +175,11 @@ def extract_data(pdf_path: Path) -> pd.DataFrame:
             _finalize_transaction(current_transaction, pending_detail_lines)
 
             booking_date, value_date, description, amount = transaction_match.groups()
-            transaction_type, transaction_subtype = _classify_transaction(description)
+            parsed_amount = _parse_amount(amount)
+            transaction_type, transaction_subtype = _classify_transaction(
+                description=description,
+                amount=parsed_amount,
+            )
 
             current_transaction = {
                 "booking_date": booking_date,
@@ -177,7 +190,7 @@ def extract_data(pdf_path: Path) -> pd.DataFrame:
                 "instrument_name": None,
                 "isin": None,
                 "quantity": None,
-                "amount": _parse_amount(amount),
+                "amount": parsed_amount,
                 "fees": None,
                 "raw_detail": None,
                 "parse_status": None,

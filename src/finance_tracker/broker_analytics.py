@@ -440,6 +440,7 @@ def _load_external_cash_flows(
           AND booking_date {comparison} :start_date
           AND booking_date <= :end_date
           AND transaction_type IN ('deposit', 'withdrawal')
+          AND COALESCE(transaction_subtype, '') != 'internal_transfer_candidate'
         ORDER BY booking_date, id
         """
     )

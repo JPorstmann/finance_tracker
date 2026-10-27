@@ -156,14 +156,18 @@ def _calculate_cash_flow_summary(
     data["transaction_subtype"] = data["transaction_subtype"].fillna("").str.lower()
     data["amount"] = pd.to_numeric(data["amount"], errors="coerce").fillna(0.0)
 
+    internal_transfer_mask = data["transaction_subtype"].eq(
+        "internal_transfer_candidate"
+    )
+
     deposits = data.loc[
-        data["transaction_type"].eq("deposit"),
+        data["transaction_type"].eq("deposit") & ~internal_transfer_mask,
         "amount",
     ].clip(lower=0).sum()
 
     withdrawals = abs(
         data.loc[
-            data["transaction_type"].eq("withdrawal"),
+            data["transaction_type"].eq("withdrawal") & ~internal_transfer_mask,
             "amount",
         ].clip(upper=0).sum()
     )
