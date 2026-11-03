@@ -1,23 +1,21 @@
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 from sqlalchemy import text
 
 from finance_tracker.db import engine
-from finance_tracker.holdings import reconstruct_holdings
-from finance_tracker.market_data.price_cache import load_cached_price_on_or_before
+from finance_tracker.market_data.price_cache import (
+    load_cached_price_on_or_before,
+)
+from finance_tracker.performance_basis import (
+    get_performance_basis,
+)
 from finance_tracker.valuation import (
     build_broker_value_history,
     load_unreconciled_invested_contributions,
     reconstruct_broker_holdings_at_date,
     value_broker_account_at_date,
 )
-
-
-EXTERNAL_CASH_FLOW_TYPES = {
-    "deposit",
-    "withdrawal",
-}
 
 
 INCOME_TRANSACTION_TYPES = {
@@ -28,20 +26,122 @@ INCOME_TRANSACTION_TYPES = {
 }
 
 
+def _to_date(
+    value: str | date,
+) -> date:
+    """Convert a database date value to a date."""
+    if isinstance(
+        value,
+        date,
+    ):
+        return value
+
+    return date.fromisoformat(
+        str(value)
+    )
+
+
+def _load_account_key(
+    account_id: int,
+) -> str:
+    """Load an account key by database ID."""
+    with engine.connect() as connection:
+        value = connection.execute(
+            text(
+                """
+                SELECT key
+                FROM accounts
+                WHERE id = :account_id
+                """
+            ),
+            {
+                "account_id": account_id,
+            },
+        ).scalar_one()
+
+    return str(
+        value
+    )
+
+
+def load_latest_broker_data_date(
+    account_id: int,
+    requested_end: date,
+) -> date | None:
+    """
+    Return the newest known broker state date.
+
+    Both transactions and snapshots are considered. The returned date never
+    exceeds the requested dashboard end date.
+
+    Args:
+        account_id: Broker account ID.
+        requested_end: Requested dashboard end date.
+
+    Returns:
+        Latest available broker date.
+    """
+    with engine.connect() as connection:
+        transaction_date = connection.execute(
+            text(
+                """
+                SELECT MAX(booking_date)
+                FROM broker_transactions
+                WHERE account_id = :account_id
+                  AND booking_date <= :requested_end
+                """
+            ),
+            {
+                "account_id": account_id,
+                "requested_end": requested_end.isoformat(),
+            },
+        ).scalar_one_or_none()
+
+        snapshot_date = connection.execute(
+            text(
+                """
+                SELECT MAX(date)
+                FROM broker_snapshots
+                WHERE account_id = :account_id
+                  AND date <= :requested_end
+                """
+            ),
+            {
+                "account_id": account_id,
+                "requested_end": requested_end.isoformat(),
+            },
+        ).scalar_one_or_none()
+
+    candidates = [
+        _to_date(
+            value
+        )
+        for value in (
+            transaction_date,
+            snapshot_date,
+        )
+        if value is not None
+    ]
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates
+    )
+
+
 def build_broker_income_cost_history(
     transactions: pd.DataFrame,
 ) -> pd.DataFrame:
     """
-    Aggregate broker income, fees, and taxes by month.
-
-    The supplied transaction DataFrame is expected to already reflect the
-    selected dashboard date range.
+    Aggregate broker income, fees and taxes by month.
 
     Args:
-        transactions: Broker transactions in the selected date range.
+        transactions: Broker transactions.
 
     Returns:
-        Monthly income and cost history with signed values.
+        Monthly income/cost DataFrame.
     """
     if transactions.empty:
         return pd.DataFrame(
@@ -55,39 +155,116 @@ def build_broker_income_cost_history(
         )
 
     data = transactions.copy()
-    data["booking_date"] = pd.to_datetime(data["booking_date"])
-    data["transaction_type"] = data["transaction_type"].fillna("").str.lower()
-    data["transaction_subtype"] = data["transaction_subtype"].fillna("").str.lower()
-    data["amount"] = pd.to_numeric(data["amount"], errors="coerce").fillna(0.0)
+
+    data["booking_date"] = pd.to_datetime(
+        data["booking_date"]
+    )
+
+    data["transaction_type"] = (
+        data["transaction_type"]
+        .fillna("")
+        .str.lower()
+    )
+
+    data["transaction_subtype"] = (
+        data["transaction_subtype"]
+        .fillna("")
+        .str.lower()
+    )
+
+    data["amount"] = pd.to_numeric(
+        data["amount"],
+        errors="coerce",
+    ).fillna(
+        0.0
+    )
 
     fee_values = pd.to_numeric(
-        data.get("fees", pd.Series(index=data.index, dtype=float)),
+        data.get(
+            "fees",
+            pd.Series(
+                index=data.index,
+                dtype=float,
+            ),
+        ),
         errors="coerce",
-    ).fillna(0.0)
+    ).fillna(
+        0.0
+    )
 
     data["income_value"] = 0.0
     data["fee_value"] = 0.0
     data["tax_value"] = 0.0
 
-    income_mask = data["transaction_type"].isin(INCOME_TRANSACTION_TYPES)
-    data.loc[income_mask, "income_value"] = data.loc[income_mask, "amount"]
+    income_mask = data[
+        "transaction_type"
+    ].isin(
+        INCOME_TRANSACTION_TYPES
+    )
 
-    explicit_fee_mask = fee_values.ne(0.0)
-    data.loc[explicit_fee_mask, "fee_value"] = -fee_values.loc[explicit_fee_mask].abs()
+    data.loc[
+        income_mask,
+        "income_value",
+    ] = data.loc[
+        income_mask,
+        "amount",
+    ]
 
-    standalone_fee_mask = data["transaction_type"].eq("fee") & ~explicit_fee_mask
-    data.loc[standalone_fee_mask, "fee_value"] = data.loc[standalone_fee_mask, "amount"]
+    explicit_fee_mask = fee_values.ne(
+        0.0
+    )
+
+    data.loc[
+        explicit_fee_mask,
+        "fee_value",
+    ] = -fee_values.loc[
+        explicit_fee_mask
+    ].abs()
+
+    standalone_fee_mask = (
+        data["transaction_type"].eq(
+            "fee"
+        )
+        & ~explicit_fee_mask
+    )
+
+    data.loc[
+        standalone_fee_mask,
+        "fee_value",
+    ] = data.loc[
+        standalone_fee_mask,
+        "amount",
+    ]
 
     tax_mask = (
-        data["transaction_type"].eq("tax")
-        | data["transaction_subtype"].str.contains("tax", na=False)
+        data["transaction_type"].eq(
+            "tax"
+        )
+        | data["transaction_subtype"].str.contains(
+            "tax",
+            na=False,
+        )
     )
-    data.loc[tax_mask, "tax_value"] = data.loc[tax_mask, "amount"]
 
-    data["month"] = data["booking_date"].dt.to_period("M")
+    data.loc[
+        tax_mask,
+        "tax_value",
+    ] = data.loc[
+        tax_mask,
+        "amount",
+    ]
+
+    data["month"] = data[
+        "booking_date"
+    ].dt.to_period(
+        "M"
+    )
 
     monthly = (
-        data.groupby("month", as_index=False)[
+        data.groupby(
+            "month",
+            as_index=False,
+        )[
             [
                 "income_value",
                 "fee_value",
@@ -109,7 +286,10 @@ def build_broker_income_cost_history(
         + monthly["fees"]
         + monthly["taxes"]
     )
-    monthly["date"] = monthly["month"].dt.to_timestamp()
+
+    monthly["date"] = monthly[
+        "month"
+    ].dt.to_timestamp()
 
     return monthly[
         [
@@ -119,15 +299,9 @@ def build_broker_income_cost_history(
             "taxes",
             "net_income",
         ]
-    ].reset_index(drop=True)
-
-
-def _to_date(value: str | date) -> date:
-    """Convert a database date value to a date."""
-    if isinstance(value, date):
-        return value
-
-    return date.fromisoformat(str(value))
+    ].reset_index(
+        drop=True
+    )
 
 
 def _load_cash_anchor(
@@ -135,18 +309,14 @@ def _load_cash_anchor(
     target_date: date,
 ) -> dict | None:
     """
-    Load the latest reliable cash anchor on or before a target date.
-
-    Official broker snapshots are preferred. If no snapshot exists, a zero
-    starting balance is accepted only when the first imported broker
-    transaction is a positive deposit.
+    Load the latest reliable cash anchor.
 
     Args:
-        account_id: Broker account database ID.
+        account_id: Broker account ID.
         target_date: Requested valuation date.
 
     Returns:
-        Cash anchor information, or None if no reliable anchor exists.
+        Cash-anchor metadata.
     """
     with engine.connect() as connection:
         snapshot = connection.execute(
@@ -170,8 +340,13 @@ def _load_cash_anchor(
 
         if snapshot is not None:
             return {
-                "anchor_date": _to_date(snapshot["date"]),
-                "cash_value": float(snapshot["cash_value"] or 0.0),
+                "anchor_date": _to_date(
+                    snapshot["date"]
+                ),
+                "cash_value": float(
+                    snapshot["cash_value"]
+                    or 0.0
+                ),
                 "source": "official_snapshot",
                 "include_anchor_date": False,
             }
@@ -189,20 +364,35 @@ def _load_cash_anchor(
                 LIMIT 1
                 """
             ),
-            {"account_id": account_id},
+            {
+                "account_id": account_id,
+            },
         ).mappings().first()
 
     if first_transaction is None:
         return None
 
-    first_date = _to_date(first_transaction["booking_date"])
-    first_type = str(first_transaction["transaction_type"] or "").lower()
-    first_amount = float(first_transaction["amount"] or 0.0)
+    first_date = _to_date(
+        first_transaction["booking_date"]
+    )
+
+    first_type = str(
+        first_transaction["transaction_type"]
+        or ""
+    ).lower()
+
+    first_amount = float(
+        first_transaction["amount"]
+        or 0.0
+    )
 
     if first_date > target_date:
         return None
 
-    if first_type != "deposit" or first_amount <= 0:
+    if (
+        first_type != "deposit"
+        or first_amount <= 0
+    ):
         return None
 
     return {
@@ -221,11 +411,11 @@ def reconstruct_broker_cash(
     Reconstruct broker cash at a historical date.
 
     Args:
-        account_id: Broker account database ID.
-        target_date: Requested valuation date.
+        account_id: Broker account ID.
+        target_date: Valuation date.
 
     Returns:
-        Cash reconstruction summary.
+        Cash reconstruction.
     """
     anchor = _load_cash_anchor(
         account_id=account_id,
@@ -241,11 +431,18 @@ def reconstruct_broker_cash(
             "anchor_date": None,
         }
 
-    comparison = ">=" if anchor["include_anchor_date"] else ">"
+    comparison = (
+        ">="
+        if anchor["include_anchor_date"]
+        else ">"
+    )
 
     query = text(
         f"""
-        SELECT COALESCE(SUM(amount), 0.0)
+        SELECT COALESCE(
+            SUM(amount),
+            0.0
+        )
         FROM broker_transactions
         WHERE account_id = :account_id
           AND booking_date {comparison} :anchor_date
@@ -263,7 +460,9 @@ def reconstruct_broker_cash(
                 query,
                 {
                     "account_id": account_id,
-                    "anchor_date": anchor["anchor_date"].isoformat(),
+                    "anchor_date": (
+                        anchor["anchor_date"].isoformat()
+                    ),
                     "target_date": target_date.isoformat(),
                 },
             ).scalar_one()
@@ -271,7 +470,12 @@ def reconstruct_broker_cash(
 
     return {
         "date": target_date,
-        "cash_value": float(anchor["cash_value"]) + cash_movement,
+        "cash_value": (
+            float(
+                anchor["cash_value"]
+            )
+            + cash_movement
+        ),
         "complete": True,
         "source": anchor["source"],
         "anchor_date": anchor["anchor_date"],
@@ -282,11 +486,12 @@ def _load_unreconciled_invested_contributions(
     account_id: int,
     valuation_date: date,
 ) -> float:
-    """Return retirement contributions still represented by the value bridge."""
+    """Return retirement contribution bridge value."""
     return load_unreconciled_invested_contributions(
         account_id=account_id,
         valuation_date=valuation_date,
     )
+
 
 def value_broker_total_at_date(
     account_id: int,
@@ -295,12 +500,14 @@ def value_broker_total_at_date(
     """
     Value broker securities and cash at a historical date.
 
+    Partial securities valuation is retained rather than discarded.
+
     Args:
-        account_id: Broker account database ID.
+        account_id: Broker account ID.
         valuation_date: Requested valuation date.
 
     Returns:
-        Total broker valuation, or None if securities cannot be valued.
+        Total account valuation.
     """
     securities = value_broker_account_at_date(
         account_id=account_id,
@@ -315,20 +522,69 @@ def value_broker_total_at_date(
         target_date=valuation_date,
     )
 
-    securities_value = float(securities["market_value"])
+    securities_value = float(
+        securities["market_value"]
+    )
+
     cash_value = cash["cash_value"]
 
-    unreconciled_contributions = _load_unreconciled_invested_contributions(
-        account_id=account_id,
-        valuation_date=valuation_date,
+    unreconciled_contributions = (
+        _load_unreconciled_invested_contributions(
+            account_id=account_id,
+            valuation_date=valuation_date,
+        )
     )
 
     securities_value += unreconciled_contributions
 
     total_value = (
-        securities_value + float(cash_value)
+        securities_value
+        + float(
+            cash_value
+        )
         if cash_value is not None
         else securities_value
+    )
+
+    securities_complete = bool(
+        securities.get(
+            "complete",
+            False,
+        )
+    )
+
+    cash_complete = bool(
+        cash["complete"]
+    )
+
+    missing_prices = int(
+        securities.get(
+            "missing_prices",
+            0,
+        )
+        or 0
+    )
+
+    position_count = int(
+        securities.get(
+            "position_count",
+            0,
+        )
+        or 0
+    )
+
+    valued_positions = int(
+        securities.get(
+            "valued_positions",
+            position_count - missing_prices,
+        )
+        or 0
+    )
+
+    complete = bool(
+        securities_complete
+        and cash_complete
+        and unreconciled_contributions == 0
     )
 
     return {
@@ -336,15 +592,16 @@ def value_broker_total_at_date(
         "securities_value": securities_value,
         "cash_value": cash_value,
         "total_value": total_value,
-        "unreconciled_contributions": unreconciled_contributions,
-        "cash_complete": bool(cash["complete"]),
+        "unreconciled_contributions": (
+            unreconciled_contributions
+        ),
+        "cash_complete": cash_complete,
         "cash_source": cash["source"],
         "cash_anchor_date": cash["anchor_date"],
-        "complete": bool(
-            securities["complete"]
-            and cash["complete"]
-            and unreconciled_contributions == 0
-        ),
+        "position_count": position_count,
+        "valued_positions": valued_positions,
+        "missing_prices": missing_prices,
+        "complete": complete,
     }
 
 
@@ -356,16 +613,13 @@ def build_broker_total_value_history(
     """
     Build broker history including reconstructed cash.
 
-    The returned ``market_value`` column intentionally represents total account
-    value so the existing broker history plot can continue to consume it.
-
     Args:
-        account_id: Broker account database ID.
-        start_date: Optional inclusive history start.
-        end_date: Optional inclusive history end.
+        account_id: Broker account ID.
+        start_date: Optional start.
+        end_date: Optional end.
 
     Returns:
-        Historical broker valuations.
+        Historical account valuations.
     """
     history = build_broker_value_history(
         account_id=account_id,
@@ -378,23 +632,38 @@ def build_broker_total_value_history(
 
     rows = []
 
-    for row in history.to_dict("records"):
-        valuation_date = pd.Timestamp(row["date"]).date()
+    for row in history.to_dict(
+        "records"
+    ):
+        valuation_date = pd.Timestamp(
+            row["date"]
+        ).date()
+
         cash = reconstruct_broker_cash(
             account_id=account_id,
             target_date=valuation_date,
         )
 
-        securities_value = float(row["market_value"])
-        cash_value = cash["cash_value"]
-        unreconciled_contributions = _load_unreconciled_invested_contributions(
-            account_id=account_id,
-            valuation_date=valuation_date,
+        securities_value = float(
+            row["market_value"]
         )
+
+        cash_value = cash["cash_value"]
+
+        unreconciled_contributions = (
+            _load_unreconciled_invested_contributions(
+                account_id=account_id,
+                valuation_date=valuation_date,
+            )
+        )
+
         securities_value += unreconciled_contributions
 
         total_value = (
-            securities_value + float(cash_value)
+            securities_value
+            + float(
+                cash_value
+            )
             if cash_value is not None
             else securities_value
         )
@@ -406,8 +675,12 @@ def build_broker_total_value_history(
                 "cash_value": cash_value,
                 "total_value": total_value,
                 "market_value": total_value,
-                "unreconciled_contributions": unreconciled_contributions,
-                "cash_complete": bool(cash["complete"]),
+                "unreconciled_contributions": (
+                    unreconciled_contributions
+                ),
+                "cash_complete": bool(
+                    cash["complete"]
+                ),
                 "cash_source": cash["source"],
                 "complete": bool(
                     row["complete"]
@@ -417,7 +690,17 @@ def build_broker_total_value_history(
             }
         )
 
-    return pd.DataFrame(rows).sort_values("date").reset_index(drop=True)
+    return (
+        pd.DataFrame(
+            rows
+        )
+        .sort_values(
+            "date"
+        )
+        .reset_index(
+            drop=True
+        )
+    )
 
 
 def _load_external_cash_flows(
@@ -426,8 +709,25 @@ def _load_external_cash_flows(
     end_date: date,
     include_start: bool,
 ) -> list[tuple[date, float]]:
-    """Load investor cash flows for money-weighted performance."""
-    comparison = ">=" if include_start else ">"
+    """
+    Load true investor cash flows.
+
+    Internal transfers are excluded.
+
+    Args:
+        account_id: Broker account ID.
+        start_date: Start date.
+        end_date: End date.
+        include_start: Include flows on start date.
+
+    Returns:
+        XIRR-sign cash flows.
+    """
+    comparison = (
+        ">="
+        if include_start
+        else ">"
+    )
 
     query = text(
         f"""
@@ -439,8 +739,14 @@ def _load_external_cash_flows(
         WHERE account_id = :account_id
           AND booking_date {comparison} :start_date
           AND booking_date <= :end_date
-          AND transaction_type IN ('deposit', 'withdrawal')
-          AND COALESCE(transaction_subtype, '') != 'internal_transfer_candidate'
+          AND transaction_type IN (
+              'deposit',
+              'withdrawal'
+          )
+          AND COALESCE(
+              transaction_subtype,
+              ''
+          ) != 'internal_transfer_candidate'
         ORDER BY booking_date, id
         """
     )
@@ -458,17 +764,29 @@ def _load_external_cash_flows(
     cash_flows = []
 
     for row in rows:
-        transaction_type = str(row["transaction_type"] or "").lower()
-        amount = abs(float(row["amount"] or 0.0))
+        transaction_type = str(
+            row["transaction_type"]
+            or ""
+        ).lower()
+
+        amount = abs(
+            float(
+                row["amount"]
+                or 0.0
+            )
+        )
 
         if transaction_type == "deposit":
             investor_cash_flow = -amount
+
         else:
             investor_cash_flow = amount
 
         cash_flows.append(
             (
-                _to_date(row["booking_date"]),
+                _to_date(
+                    row["booking_date"]
+                ),
                 investor_cash_flow,
             )
         )
@@ -476,82 +794,184 @@ def _load_external_cash_flows(
     return cash_flows
 
 
+def _sum_external_contributions(
+    account_id: int,
+    start_date: date,
+    end_date: date,
+    include_start: bool,
+) -> tuple[float, float, float]:
+    """
+    Return deposits, withdrawals and net contributions.
+
+    Args:
+        account_id: Broker account ID.
+        start_date: Flow start.
+        end_date: Flow end.
+        include_start: Include start-date transactions.
+
+    Returns:
+        Deposits, withdrawals and net contribution.
+    """
+    flows = _load_external_cash_flows(
+        account_id=account_id,
+        start_date=start_date,
+        end_date=end_date,
+        include_start=include_start,
+    )
+
+    deposits = -sum(
+        value
+        for _, value in flows
+        if value < 0
+    )
+
+    withdrawals = sum(
+        value
+        for _, value in flows
+        if value > 0
+    )
+
+    net_contributions = (
+        deposits
+        - withdrawals
+    )
+
+    return (
+        float(
+            deposits
+        ),
+        float(
+            withdrawals
+        ),
+        float(
+            net_contributions
+        ),
+    )
+
+
 def _xnpv(
     rate: float,
-    cash_flows: list[tuple[date, float]],
+    cash_flows: list[
+        tuple[date, float]
+    ],
 ) -> float:
-    """Calculate net present value for irregularly dated cash flows."""
-    first_date = cash_flows[0][0]
+    """Calculate XNPV."""
+    first_date = cash_flows[
+        0
+    ][0]
 
     return sum(
-        value / (1.0 + rate) ** ((flow_date - first_date).days / 365.0)
-        for flow_date, value in cash_flows
+        value
+        / (
+            1.0
+            + rate
+        )
+        ** (
+            (
+                flow_date
+                - first_date
+            ).days
+            / 365.0
+        )
+        for flow_date, value
+        in cash_flows
     )
 
 
 def _xirr(
-    cash_flows: list[tuple[date, float]],
+    cash_flows: list[
+        tuple[date, float]
+    ],
 ) -> float | None:
-    """Calculate an annualized money-weighted return using bisection."""
+    """Calculate annualized XIRR by bisection."""
     if not cash_flows:
         return None
 
-    values = [value for _, value in cash_flows]
+    values = [
+        value
+        for _, value
+        in cash_flows
+    ]
 
-    if not any(value < 0 for value in values) or not any(value > 0 for value in values):
+    if (
+        not any(
+            value < 0
+            for value in values
+        )
+        or not any(
+            value > 0
+            for value in values
+        )
+    ):
         return None
 
     low = -0.9999
     high = 1.0
-    low_value = _xnpv(low, cash_flows)
-    high_value = _xnpv(high, cash_flows)
 
-    while low_value * high_value > 0 and high < 1_000_000:
+    low_value = _xnpv(
+        low,
+        cash_flows,
+    )
+
+    high_value = _xnpv(
+        high,
+        cash_flows,
+    )
+
+    while (
+        low_value
+        * high_value
+        > 0
+        and high < 1_000_000
+    ):
         high *= 2.0
-        high_value = _xnpv(high, cash_flows)
 
-    if low_value * high_value > 0:
+        high_value = _xnpv(
+            high,
+            cash_flows,
+        )
+
+    if (
+        low_value
+        * high_value
+        > 0
+    ):
         return None
 
-    for _ in range(200):
-        midpoint = (low + high) / 2.0
-        midpoint_value = _xnpv(midpoint, cash_flows)
+    for _ in range(
+        200
+    ):
+        midpoint = (
+            low
+            + high
+        ) / 2.0
 
-        if abs(midpoint_value) < 1e-8:
+        midpoint_value = _xnpv(
+            midpoint,
+            cash_flows,
+        )
+
+        if abs(
+            midpoint_value
+        ) < 1e-8:
             return midpoint
 
-        if low_value * midpoint_value <= 0:
+        if (
+            low_value
+            * midpoint_value
+            <= 0
+        ):
             high = midpoint
             high_value = midpoint_value
+
         else:
             low = midpoint
             low_value = midpoint_value
 
-    return (low + high) / 2.0
-
-
-def _load_first_transaction(
-    account_id: int,
-) -> dict | None:
-    """Load the first broker transaction for an account."""
-    with engine.connect() as connection:
-        row = connection.execute(
-            text(
-                """
-                SELECT
-                    booking_date,
-                    transaction_type,
-                    amount
-                FROM broker_transactions
-                WHERE account_id = :account_id
-                ORDER BY booking_date, id
-                LIMIT 1
-                """
-            ),
-            {"account_id": account_id},
-        ).mappings().first()
-
-    return dict(row) if row is not None else None
+    return (
+        low
+        + high
+    ) / 2.0
 
 
 def _load_first_snapshot_date(
@@ -559,7 +979,7 @@ def _load_first_snapshot_date(
     start_date: date,
     end_date: date,
 ) -> date | None:
-    """Load the first official snapshot inside a selected period."""
+    """Load first snapshot inside a selected period."""
     with engine.connect() as connection:
         value = connection.execute(
             text(
@@ -578,7 +998,185 @@ def _load_first_snapshot_date(
             },
         ).scalar_one_or_none()
 
-    return _to_date(value) if value is not None else None
+    if value is None:
+        return None
+
+    return _to_date(
+        value
+    )
+
+
+def _select_performance_anchor(
+    account_id: int,
+    start_date: date,
+    end_date: date,
+    configured_basis: dict | None,
+) -> tuple[
+    date,
+    float | None,
+    str | None,
+]:
+    """
+    Select a usable valuation anchor.
+
+    Args:
+        account_id: Broker account ID.
+        start_date: Requested start.
+        end_date: Requested end.
+        configured_basis: Optional configured basis.
+
+    Returns:
+        Effective date, opening portfolio value and source.
+    """
+    start_valuation = value_broker_total_at_date(
+        account_id=account_id,
+        valuation_date=start_date,
+    )
+
+    if start_valuation is not None:
+        return (
+            start_date,
+            float(
+                start_valuation["total_value"]
+            ),
+            (
+                "selected_start"
+                if start_valuation["complete"]
+                else "selected_start_partial"
+            ),
+        )
+
+    if (
+        configured_basis is not None
+        and start_date
+        <= configured_basis["date"]
+        <= end_date
+    ):
+        return (
+            configured_basis["date"],
+            float(
+                configured_basis[
+                    "opening_portfolio_value"
+                ]
+            ),
+            "configured_basis",
+        )
+
+    snapshot_date = _load_first_snapshot_date(
+        account_id=account_id,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    if snapshot_date is not None:
+        snapshot_valuation = value_broker_total_at_date(
+            account_id=account_id,
+            valuation_date=snapshot_date,
+        )
+
+        if snapshot_valuation is not None:
+            return (
+                snapshot_date,
+                float(
+                    snapshot_valuation["total_value"]
+                ),
+                (
+                    "official_snapshot"
+                    if snapshot_valuation["complete"]
+                    else "official_snapshot_partial"
+                ),
+            )
+
+    return (
+        start_date,
+        None,
+        None,
+    )
+
+
+def _calculate_invested_capital(
+    account_id: int,
+    account_key: str,
+    end_date: date,
+    effective_start: date,
+    start_value: float,
+) -> tuple[
+    float,
+    str,
+]:
+    """
+    Calculate an invested-capital basis.
+
+    A configured historical capital basis takes priority. Otherwise the
+    selected reliable valuation anchor is treated as the period capital basis.
+
+    Args:
+        account_id: Broker account ID.
+        account_key: Account key.
+        end_date: Performance end.
+        effective_start: Performance start.
+        start_value: Opening portfolio value.
+
+    Returns:
+        Invested capital and scope.
+    """
+    configured_basis = get_performance_basis(
+        account_key
+    )
+
+    if (
+        configured_basis is not None
+        and configured_basis["date"] <= end_date
+    ):
+        (
+            _,
+            _,
+            net_contributions,
+        ) = _sum_external_contributions(
+            account_id=account_id,
+            start_date=configured_basis["date"],
+            end_date=end_date,
+            include_start=False,
+        )
+
+        invested_capital = (
+            float(
+                configured_basis[
+                    "opening_invested_capital"
+                ]
+            )
+            + net_contributions
+        )
+
+        return (
+            float(
+                invested_capital
+            ),
+            "known_historical_basis",
+        )
+
+    (
+        _,
+        _,
+        period_net_contributions,
+    ) = _sum_external_contributions(
+        account_id=account_id,
+        start_date=effective_start,
+        end_date=end_date,
+        include_start=False,
+    )
+
+    invested_capital = (
+        start_value
+        + period_net_contributions
+    )
+
+    return (
+        float(
+            invested_capital
+        ),
+        "performance_period",
+    )
 
 
 def calculate_broker_performance(
@@ -587,151 +1185,243 @@ def calculate_broker_performance(
     end_date: date,
 ) -> dict:
     """
-    Calculate cash-flow-aware broker performance for a selected period.
+    Calculate broker performance from a reliable valuation anchor.
 
-    Money-weighted return is annualized XIRR. If the selected start predates a
-    reliable valuation anchor, the period starts at the first usable official
-    snapshot. For a complete transaction history beginning with a deposit, the
-    account can instead be evaluated from inception with an opening value of
-    zero.
+    Invested capital is calculated independently of current market-price
+    completeness. Gain/loss and MWR are calculated whenever an opening and
+    closing portfolio value exist, but are flagged as partial when price
+    coverage is incomplete.
 
     Args:
-        account_id: Broker account database ID.
-        start_date: Requested inclusive period start.
-        end_date: Requested inclusive period end.
+        account_id: Broker account ID.
+        start_date: Requested start date.
+        end_date: Requested end date.
 
     Returns:
         Performance summary.
     """
     if start_date > end_date:
-        raise ValueError("start_date must not be after end_date.")
-
-    first_transaction = _load_first_transaction(account_id)
-    transaction_start = None
-    transaction_history_from_zero = False
-
-    if first_transaction is not None:
-        transaction_start = _to_date(first_transaction["booking_date"])
-        transaction_history_from_zero = (
-            str(first_transaction["transaction_type"] or "").lower() == "deposit"
-            and float(first_transaction["amount"] or 0.0) > 0
+        raise ValueError(
+            "start_date must not be after end_date."
         )
 
-    start_valuation = value_broker_total_at_date(
-        account_id=account_id,
-        valuation_date=start_date,
+    account_key = _load_account_key(
+        account_id
     )
 
-    effective_start = start_date
-    start_value = None
-    include_start_flows = False
-    start_source = None
+    configured_basis = get_performance_basis(
+        account_key
+    )
 
-    if start_valuation is not None and start_valuation["complete"]:
-        start_value = float(start_valuation["total_value"])
-        start_source = "selected_start"
-    elif (
-        transaction_history_from_zero
-        and transaction_start is not None
-        and start_date <= transaction_start <= end_date
-    ):
-        effective_start = transaction_start
-        start_value = 0.0
-        include_start_flows = True
-        start_source = "transaction_inception"
-    else:
-        snapshot_date = _load_first_snapshot_date(
-            account_id=account_id,
-            start_date=start_date,
-            end_date=end_date,
-        )
-
-        if snapshot_date is not None:
-            snapshot_valuation = value_broker_total_at_date(
-                account_id=account_id,
-                valuation_date=snapshot_date,
-            )
-
-            if snapshot_valuation is not None and snapshot_valuation["complete"]:
-                effective_start = snapshot_date
-                start_value = float(snapshot_valuation["total_value"])
-                start_source = "official_snapshot"
+    (
+        effective_start,
+        start_value,
+        start_source,
+    ) = _select_performance_anchor(
+        account_id=account_id,
+        start_date=start_date,
+        end_date=end_date,
+        configured_basis=configured_basis,
+    )
 
     end_valuation = value_broker_total_at_date(
         account_id=account_id,
         valuation_date=end_date,
     )
 
-    if (
-        start_value is None
-        or end_valuation is None
-        or not end_valuation["complete"]
-    ):
+    if start_value is None:
         return {
             "available": False,
+            "capital_available": False,
             "requested_start_date": start_date,
             "effective_start_date": effective_start,
             "end_date": end_date,
-            "reason": "No complete cash and securities valuation is available for the period.",
+            "reason": (
+                "No opening valuation anchor is available "
+                "for the selected period."
+            ),
         }
 
-    end_value = float(end_valuation["total_value"])
-    external_flows = _load_external_cash_flows(
+    invested_capital, capital_scope = (
+        _calculate_invested_capital(
+            account_id=account_id,
+            account_key=account_key,
+            end_date=end_date,
+            effective_start=effective_start,
+            start_value=start_value,
+        )
+    )
+
+    (
+        deposits,
+        withdrawals,
+        net_contributions,
+    ) = _sum_external_contributions(
         account_id=account_id,
         start_date=effective_start,
         end_date=end_date,
-        include_start=include_start_flows,
+        include_start=False,
     )
 
-    deposits = -sum(value for _, value in external_flows if value < 0)
-    withdrawals = sum(value for _, value in external_flows if value > 0)
-    net_contributions = deposits - withdrawals
-    investment_gain = end_value - start_value - net_contributions
-
-    xirr_flows = []
-
-    if start_value > 0:
-        xirr_flows.append((effective_start, -start_value))
-
-    xirr_flows.extend(external_flows)
-    xirr_flows.append((end_date, end_value))
-
-    money_weighted_return = _xirr(xirr_flows)
-
-    invested_capital = None
-
-    if transaction_history_from_zero and transaction_start is not None:
-        inception_flows = _load_external_cash_flows(
-            account_id=account_id,
-            start_date=transaction_start,
-            end_date=end_date,
-            include_start=True,
-        )
-        inception_deposits = -sum(value for _, value in inception_flows if value < 0)
-        inception_withdrawals = sum(value for _, value in inception_flows if value > 0)
-        invested_capital = inception_deposits - inception_withdrawals
-
-    return {
-        "available": True,
+    base_result = {
+        "capital_available": True,
         "requested_start_date": start_date,
         "effective_start_date": effective_start,
         "end_date": end_date,
         "start_source": start_source,
-        "start_value": start_value,
+        "start_value": float(
+            start_value
+        ),
+        "deposits": deposits,
+        "withdrawals": withdrawals,
+        "net_contributions": net_contributions,
+        "invested_capital": invested_capital,
+        "invested_capital_scope": capital_scope,
+    }
+
+    if end_valuation is None:
+        return {
+            **base_result,
+            "available": False,
+            "complete": False,
+            "reason": (
+                "Invested capital is available, but no closing "
+                "portfolio valuation exists."
+            ),
+        }
+
+    end_value = float(
+        end_valuation["total_value"]
+    )
+
+    end_complete = bool(
+        end_valuation.get(
+            "complete",
+            False,
+        )
+    )
+
+    start_valuation = value_broker_total_at_date(
+        account_id=account_id,
+        valuation_date=effective_start,
+    )
+
+    start_complete = bool(
+        (
+            start_valuation is not None
+            and start_valuation.get(
+                "complete",
+                False,
+            )
+        )
+        or start_source == "configured_basis"
+    )
+
+    performance_complete = bool(
+        start_complete
+        and end_complete
+    )
+
+    period_investment_gain = (
+        end_value
+        - start_value
+        - net_contributions
+    )
+
+    gain_loss = (
+        end_value
+        - invested_capital
+    )
+
+    simple_return = (
+        gain_loss
+        / invested_capital
+        * 100.0
+        if invested_capital != 0
+        else None
+    )
+
+    external_flows = _load_external_cash_flows(
+        account_id=account_id,
+        start_date=effective_start,
+        end_date=end_date,
+        include_start=False,
+    )
+
+    xirr_flows = [
+        (
+            effective_start,
+            -start_value,
+        )
+    ]
+
+    xirr_flows.extend(
+        external_flows
+    )
+
+    xirr_flows.append(
+        (
+            end_date,
+            end_value,
+        )
+    )
+
+    money_weighted_return = _xirr(
+        xirr_flows
+    )
+
+    return {
+        **base_result,
+        "available": True,
+        "complete": performance_complete,
         "end_value": end_value,
-        "securities_value": float(end_valuation["securities_value"]),
-        "cash_value": float(end_valuation["cash_value"]),
-        "deposits": float(deposits),
-        "withdrawals": float(withdrawals),
-        "net_contributions": float(net_contributions),
-        "investment_gain": float(investment_gain),
-        "invested_capital": (
-            float(invested_capital)
-            if invested_capital is not None
+        "securities_value": float(
+            end_valuation["securities_value"]
+        ),
+        "cash_value": (
+            float(
+                end_valuation["cash_value"]
+            )
+            if end_valuation["cash_value"] is not None
+            else None
+        ),
+        "position_count": int(
+            end_valuation.get(
+                "position_count",
+                0,
+            )
+            or 0
+        ),
+        "valued_positions": int(
+            end_valuation.get(
+                "valued_positions",
+                0,
+            )
+            or 0
+        ),
+        "missing_prices": int(
+            end_valuation.get(
+                "missing_prices",
+                0,
+            )
+            or 0
+        ),
+        "investment_gain": float(
+            period_investment_gain
+        ),
+        "gain_loss": float(
+            gain_loss
+        ),
+        "simple_return_pct": (
+            float(
+                simple_return
+            )
+            if simple_return is not None
             else None
         ),
         "money_weighted_return_pct": (
-            money_weighted_return * 100.0
+            money_weighted_return
+            * 100.0
             if money_weighted_return is not None
             else None
         ),
@@ -743,18 +1433,14 @@ def load_current_broker_holdings(
     valuation_date: date,
 ) -> pd.DataFrame:
     """
-    Reconstruct and value broker holdings at a requested date.
-
-    Snapshot quantities are used as the anchor. Estimated retirement
-    contribution purchases are included when a sufficiently recent purchase
-    price is available.
+    Reconstruct and value holdings at a requested date.
 
     Args:
-        account_id: Broker account database ID.
-        valuation_date: Requested holdings date.
+        account_id: Broker account ID.
+        valuation_date: Valuation date.
 
     Returns:
-        Valued holdings at the requested date.
+        Valued holdings.
     """
     positions = reconstruct_broker_holdings_at_date(
         account_id=account_id,
@@ -776,11 +1462,19 @@ def load_current_broker_holdings(
         )
         if column in positions.columns
     ]
-    positions = positions[keep_columns].copy()
+
+    positions = positions[
+        keep_columns
+    ].copy()
 
     positions = positions[
         positions["quantity"].notna()
-        & (positions["quantity"].astype(float).abs() > 1e-12)
+        & (
+            positions["quantity"]
+            .astype(float)
+            .abs()
+            > 1e-12
+        )
     ].copy()
 
     if positions.empty:
@@ -789,27 +1483,56 @@ def load_current_broker_holdings(
     valued_rows = []
 
     with engine.connect() as connection:
-        for row in positions.itertuples(index=False):
+        for row in positions.itertuples(
+            index=False
+        ):
             price = load_cached_price_on_or_before(
                 connection=connection,
-                instrument_id=int(row.instrument_id),
+                instrument_id=int(
+                    row.instrument_id
+                ),
                 target_date=valuation_date,
             )
 
-            latest_price = float(price["price"]) if price is not None else None
-            quantity = float(row.quantity)
+            latest_price = (
+                float(
+                    price["price"]
+                )
+                if price is not None
+                else None
+            )
+
+            quantity = float(
+                row.quantity
+            )
+
             market_value = (
-                quantity * latest_price
+                quantity
+                * latest_price
                 if latest_price is not None
                 else None
             )
 
             valued_rows.append(
                 {
-                    "instrument_id": int(row.instrument_id),
-                    "isin": getattr(row, "isin", None),
-                    "name": getattr(row, "name", None),
-                    "ticker": getattr(row, "ticker", None),
+                    "instrument_id": int(
+                        row.instrument_id
+                    ),
+                    "isin": getattr(
+                        row,
+                        "isin",
+                        None,
+                    ),
+                    "name": getattr(
+                        row,
+                        "name",
+                        None,
+                    ),
+                    "ticker": getattr(
+                        row,
+                        "ticker",
+                        None,
+                    ),
                     "quantity": quantity,
                     "latest_price": latest_price,
                     "market_value": market_value,
@@ -819,29 +1542,26 @@ def load_current_broker_holdings(
                         else None
                     ),
                     "history_complete": bool(
-                        getattr(row, "history_complete", False)
+                        getattr(
+                            row,
+                            "history_complete",
+                            False,
+                        )
                     ),
                 }
             )
 
-    return pd.DataFrame(valued_rows)
+    return pd.DataFrame(
+        valued_rows
+    )
+
 
 def build_broker_overview_history(
     account_ids: list[int],
     start_date: date,
     end_date: date,
 ) -> pd.DataFrame:
-    """
-    Build combined broker-account value history.
-
-    Args:
-        account_ids: Broker account database IDs.
-        start_date: Inclusive history start.
-        end_date: Inclusive history end.
-
-    Returns:
-        Combined securities, cash, and total broker values by date.
-    """
+    """Build combined broker-account value history."""
     histories = []
 
     for account_id in account_ids:
@@ -863,8 +1583,12 @@ def build_broker_overview_history(
                 "complete",
             ]
         ].copy()
+
         current["account_id"] = account_id
-        histories.append(current)
+
+        histories.append(
+            current
+        )
 
     if not histories:
         return pd.DataFrame()
@@ -875,40 +1599,51 @@ def build_broker_overview_history(
     )
 
     combined["date"] = pd.to_datetime(
-        combined["date"],
+        combined["date"]
     ).dt.date
 
-    combined["securities_value"] = pd.to_numeric(
-        combined["securities_value"],
-        errors="coerce",
-    )
-
-    combined["cash_value"] = pd.to_numeric(
-        combined["cash_value"],
-        errors="coerce",
-    )
-
-    combined["total_value"] = pd.to_numeric(
-        combined["total_value"],
-        errors="coerce",
-    )
-
     grouped = (
-        combined.groupby("date", as_index=False)
-        .agg(
-            securities_value=("securities_value", "sum"),
-            cash_value=("cash_value", "sum"),
-            total_value=("total_value", "sum"),
-            account_count=("account_id", "nunique"),
-            complete=("complete", "all"),
+        combined.groupby(
+            "date",
+            as_index=False,
         )
-        .sort_values("date")
-        .reset_index(drop=True)
+        .agg(
+            securities_value=(
+                "securities_value",
+                "sum",
+            ),
+            cash_value=(
+                "cash_value",
+                "sum",
+            ),
+            total_value=(
+                "total_value",
+                "sum",
+            ),
+            account_count=(
+                "account_id",
+                "nunique",
+            ),
+            complete=(
+                "complete",
+                "all",
+            ),
+        )
+        .sort_values(
+            "date"
+        )
+        .reset_index(
+            drop=True
+        )
     )
 
     grouped["complete"] = (
         grouped["complete"]
-        & grouped["account_count"].eq(len(account_ids))
+        & grouped["account_count"].eq(
+            len(
+                account_ids
+            )
+        )
     )
 
     return grouped
@@ -920,10 +1655,11 @@ def calculate_broker_overview_performance(
     end_date: date,
 ) -> dict:
     """
-    Calculate money-weighted performance across all broker accounts.
+    Calculate combined performance across all broker accounts.
 
-    A common reliable start date is selected across all accounts so transfers
-    and contributions are evaluated against one combined portfolio.
+    A common performance start is selected across all accounts. Partial
+    valuations are retained so incomplete market-price coverage does not
+    suppress otherwise usable portfolio performance.
 
     Args:
         account_ids: Broker account database IDs.
@@ -936,6 +1672,7 @@ def calculate_broker_overview_performance(
     if not account_ids:
         return {
             "available": False,
+            "capital_available": False,
             "reason": "No broker accounts are available.",
         }
 
@@ -948,21 +1685,46 @@ def calculate_broker_overview_performance(
         for account_id in account_ids
     ]
 
-    available = [
-        result
+    capital_available = all(
+        result.get(
+            "capital_available",
+            False,
+        )
         for result in individual
-        if result.get("available")
-    ]
+    )
 
-    if len(available) != len(account_ids):
+    performance_available = all(
+        result.get(
+            "available",
+            False,
+        )
+        for result in individual
+    )
+
+    invested_capital = None
+
+    if capital_available:
+        invested_capital = sum(
+            float(
+                result["invested_capital"]
+            )
+            for result in individual
+        )
+
+    if not performance_available:
         return {
             "available": False,
-            "reason": "Not all broker accounts have a complete performance period.",
+            "capital_available": capital_available,
+            "invested_capital": invested_capital,
+            "reason": (
+                "Not all broker accounts have a usable "
+                "closing portfolio valuation."
+            ),
         }
 
     effective_start = max(
         result["effective_start_date"]
-        for result in available
+        for result in individual
     )
 
     start_values = []
@@ -970,12 +1732,14 @@ def calculate_broker_overview_performance(
     securities_values = []
     cash_values = []
     external_flows = []
+    complete = True
 
     for account_id in account_ids:
         start_valuation = value_broker_total_at_date(
             account_id=account_id,
             valuation_date=effective_start,
         )
+
         end_valuation = value_broker_total_at_date(
             account_id=account_id,
             valuation_date=end_date,
@@ -984,18 +1748,53 @@ def calculate_broker_overview_performance(
         if (
             start_valuation is None
             or end_valuation is None
-            or not start_valuation["complete"]
-            or not end_valuation["complete"]
         ):
             return {
                 "available": False,
-                "reason": "A combined reliable start or end valuation is unavailable.",
+                "capital_available": capital_available,
+                "invested_capital": invested_capital,
+                "reason": (
+                    "A combined opening or closing "
+                    "portfolio valuation is unavailable."
+                ),
             }
 
-        start_values.append(float(start_valuation["total_value"]))
-        end_values.append(float(end_valuation["total_value"]))
-        securities_values.append(float(end_valuation["securities_value"]))
-        cash_values.append(float(end_valuation["cash_value"]))
+        start_values.append(
+            float(
+                start_valuation["total_value"]
+            )
+        )
+
+        end_values.append(
+            float(
+                end_valuation["total_value"]
+            )
+        )
+
+        securities_values.append(
+            float(
+                end_valuation["securities_value"]
+            )
+        )
+
+        cash_values.append(
+            float(
+                end_valuation["cash_value"]
+                or 0.0
+            )
+        )
+
+        complete = bool(
+            complete
+            and start_valuation.get(
+                "complete",
+                False,
+            )
+            and end_valuation.get(
+                "complete",
+                False,
+            )
+        )
 
         external_flows.extend(
             _load_external_cash_flows(
@@ -1006,48 +1805,136 @@ def calculate_broker_overview_performance(
             )
         )
 
-    start_value = sum(start_values)
-    end_value = sum(end_values)
-    deposits = -sum(value for _, value in external_flows if value < 0)
-    withdrawals = sum(value for _, value in external_flows if value > 0)
-    net_contributions = deposits - withdrawals
-    investment_gain = end_value - start_value - net_contributions
+    start_value = sum(
+        start_values
+    )
 
-    xirr_flows = [(effective_start, -start_value)]
-    xirr_flows.extend(external_flows)
-    xirr_flows.append((end_date, end_value))
-    money_weighted_return = _xirr(xirr_flows)
+    end_value = sum(
+        end_values
+    )
 
-    invested_capitals = [
-        result.get("invested_capital")
-        for result in available
-    ]
-    invested_capital = (
-        sum(float(value) for value in invested_capitals)
-        if all(value is not None for value in invested_capitals)
+    deposits = -sum(
+        value
+        for _, value in external_flows
+        if value < 0
+    )
+
+    withdrawals = sum(
+        value
+        for _, value in external_flows
+        if value > 0
+    )
+
+    net_contributions = (
+        deposits
+        - withdrawals
+    )
+
+    investment_gain = (
+        end_value
+        - start_value
+        - net_contributions
+    )
+
+    gain_loss = (
+        end_value
+        - invested_capital
+        if invested_capital is not None
         else None
+    )
+
+    simple_return = (
+        gain_loss
+        / invested_capital
+        * 100.0
+        if (
+            gain_loss is not None
+            and invested_capital
+        )
+        else None
+    )
+
+    xirr_flows = [
+        (
+            effective_start,
+            -start_value,
+        )
+    ]
+
+    xirr_flows.extend(
+        external_flows
+    )
+
+    xirr_flows.append(
+        (
+            end_date,
+            end_value,
+        )
+    )
+
+    money_weighted_return = _xirr(
+        xirr_flows
     )
 
     return {
         "available": True,
+        "capital_available": capital_available,
+        "complete": complete,
         "requested_start_date": start_date,
         "effective_start_date": effective_start,
         "end_date": end_date,
-        "start_value": float(start_value),
-        "end_value": float(end_value),
-        "securities_value": float(sum(securities_values)),
-        "cash_value": float(sum(cash_values)),
-        "deposits": float(deposits),
-        "withdrawals": float(withdrawals),
-        "net_contributions": float(net_contributions),
-        "investment_gain": float(investment_gain),
+        "start_value": float(
+            start_value
+        ),
+        "end_value": float(
+            end_value
+        ),
+        "securities_value": float(
+            sum(
+                securities_values
+            )
+        ),
+        "cash_value": float(
+            sum(
+                cash_values
+            )
+        ),
+        "deposits": float(
+            deposits
+        ),
+        "withdrawals": float(
+            withdrawals
+        ),
+        "net_contributions": float(
+            net_contributions
+        ),
+        "investment_gain": float(
+            investment_gain
+        ),
+        "gain_loss": (
+            float(
+                gain_loss
+            )
+            if gain_loss is not None
+            else None
+        ),
         "invested_capital": (
-            float(invested_capital)
+            float(
+                invested_capital
+            )
             if invested_capital is not None
             else None
         ),
+        "simple_return_pct": (
+            float(
+                simple_return
+            )
+            if simple_return is not None
+            else None
+        ),
         "money_weighted_return_pct": (
-            money_weighted_return * 100.0
+            money_weighted_return
+            * 100.0
             if money_weighted_return is not None
             else None
         ),

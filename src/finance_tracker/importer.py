@@ -8,15 +8,40 @@ from sqlalchemy.engine import Connection
 
 from finance_tracker.db import engine
 from finance_tracker.extractors import (
-    deka_quarterly, dkb, dkb_credit_card, scalable, scalable_quarterly, sparkasse, scalable_tagesgeld)
-from finance_tracker.extractors.scalable_quarterly import QuarterlyStatementResult
-from finance_tracker.instruments import get_or_create_instrument
-from finance_tracker.import_errors import record_import_error, resolve_import_error
-from finance_tracker.paths import resolve_project_path
+    deka_quarterly,
+    dkb,
+    dkb_credit_card,
+    scalable,
+    scalable_quarterly,
+    scalable_tagesgeld,
+    sparkasse,
+)
+from finance_tracker.extractors.scalable_quarterly import (
+    QuarterlyStatementResult,
+)
+from finance_tracker.import_errors import (
+    record_import_error,
+    resolve_import_error,
+)
+from finance_tracker.instruments import (
+    get_or_create_instrument,
+)
+from finance_tracker.paths import (
+    resolve_project_path,
+)
 
 
-ExtractorResult = pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame] | QuarterlyStatementResult
-Extractor = Callable[[str | Path], ExtractorResult]
+ExtractorResult = (
+    pd.DataFrame
+    | tuple[pd.DataFrame, pd.DataFrame]
+    | QuarterlyStatementResult
+)
+
+Extractor = Callable[
+    [str | Path],
+    ExtractorResult,
+]
+
 
 EXTRACTORS: dict[str, Extractor] = {
     "sparkasse": sparkasse.extract_data,
@@ -29,7 +54,9 @@ EXTRACTORS: dict[str, Extractor] = {
 }
 
 
-def file_hash(path: str | Path) -> str:
+def file_hash(
+    path: str | Path,
+) -> str:
     """
     Calculate the SHA-256 hash of a file.
 
@@ -39,10 +66,14 @@ def file_hash(path: str | Path) -> str:
     Returns:
         SHA-256 hash as a hexadecimal string.
     """
-    return sha256(Path(path).read_bytes()).hexdigest()
+    return sha256(
+        Path(path).read_bytes()
+    ).hexdigest()
 
 
-def _value_or_none(value):
+def _value_or_none(
+    value,
+):
     """
     Convert pandas missing values to None.
 
@@ -50,13 +81,20 @@ def _value_or_none(value):
         value: Value originating from a DataFrame row.
 
     Returns:
-        Original value or None if the value is missing.
+        Original value or None if missing.
     """
-    return None if pd.isna(value) else value
+    if pd.isna(
+        value
+    ):
+        return None
+
+    return value
 
 
-def _normalize_extractor_output(transaction_df: pd.DataFrame,
-                                balance_df: pd.DataFrame,) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _normalize_extractor_output(
+    transaction_df: pd.DataFrame,
+    balance_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Rename bank extractor columns to the internal database format.
 
@@ -83,24 +121,29 @@ def _normalize_extractor_output(transaction_df: pd.DataFrame,
         }
     )
 
-    return transaction_df, balance_df
+    return (
+        transaction_df,
+        balance_df,
+    )
 
 
-def _insert_source_file(connection: Connection,
-                        account_id: int,
-                        path: Path,
-                        source_hash: str,) -> int:
+def _insert_source_file(
+    connection: Connection,
+    account_id: int,
+    path: Path,
+    source_hash: str,
+) -> int:
     """
     Insert a source statement and return its database ID.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the account.
-        path: Path to the source statement.
-        source_hash: SHA-256 hash of the source file.
+        account_id: Database account ID.
+        path: Source statement.
+        source_hash: SHA-256 hash.
 
     Returns:
-        Database ID of the inserted source file.
+        Source-file database ID.
     """
     result = connection.execute(
         text(
@@ -125,25 +168,189 @@ def _insert_source_file(connection: Connection,
     )
 
     if result.lastrowid is None:
-        raise RuntimeError(f"Unable to create source file entry for {path.name}")
+        raise RuntimeError(
+            f"Unable to create source file entry for "
+            f"{path.name}"
+        )
 
-    return int(result.lastrowid)
+    return int(
+        result.lastrowid
+    )
 
 
-def _insert_transactions(connection: Connection,
-                         account_id: int,
-                         source_file_id: int,
-                         transaction_df: pd.DataFrame) -> None:
+def _is_correction_statement(
+    path: Path,
+) -> bool:
+    """
+    Return whether a broker statement is explicitly a correction.
+
+    Args:
+        path: Statement path.
+
+    Returns:
+        True for correction statements.
+    """
+    return (
+        "correction"
+        in path.name.lower()
+    )
+
+
+def _broker_statement_period(
+    transaction_df: pd.DataFrame,
+) -> tuple[str, str] | None:
+    """
+    Determine the booking-date coverage of a broker statement.
+
+    Args:
+        transaction_df: Extracted broker transactions.
+
+    Returns:
+        ISO start/end dates or None.
+    """
+    if (
+        transaction_df.empty
+        or "booking_date"
+        not in transaction_df.columns
+    ):
+        return None
+
+    dates = pd.to_datetime(
+        transaction_df[
+            "booking_date"
+        ],
+        errors="coerce",
+    ).dropna()
+
+    if dates.empty:
+        return None
+
+    return (
+        dates.min().date().isoformat(),
+        dates.max().date().isoformat(),
+    )
+
+
+def _supersede_previous_broker_statement(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    path: Path,
+    transaction_df: pd.DataFrame,
+) -> None:
+    """
+    Remove economic rows superseded by an explicit correction.
+
+    The original source_files row remains for auditability. Only its
+    broker transactions and dependent transfer matches are removed.
+
+    Args:
+        connection: Active database connection.
+        account_id: Broker account ID.
+        source_file_id: New correction source-file ID.
+        path: Correction PDF path.
+        transaction_df: Extracted correction transactions.
+    """
+    if not _is_correction_statement(
+        path
+    ):
+        return
+
+    period = _broker_statement_period(
+        transaction_df
+    )
+
+    if period is None:
+        return
+
+    start_date, end_date = period
+
+    replaced_source_ids = connection.execute(
+        text(
+            """
+            SELECT
+                sf.id
+            FROM source_files sf
+            JOIN broker_transactions bt
+                ON bt.source_file_id = sf.id
+            WHERE sf.account_id = :account_id
+              AND sf.id != :source_file_id
+              AND LOWER(sf.filename)
+                  NOT LIKE '%correction%'
+            GROUP BY
+                sf.id
+            HAVING MIN(bt.booking_date) = :start_date
+               AND MAX(bt.booking_date) = :end_date
+            """
+        ),
+        {
+            "account_id": account_id,
+            "source_file_id": source_file_id,
+            "start_date": start_date,
+            "end_date": end_date,
+        },
+    ).scalars().all()
+
+    for replaced_source_id in replaced_source_ids:
+        connection.execute(
+            text(
+                """
+                DELETE FROM transfers
+                WHERE source_broker_transaction_id IN (
+                    SELECT id
+                    FROM broker_transactions
+                    WHERE source_file_id =
+                        :source_file_id
+                )
+                OR destination_broker_transaction_id IN (
+                    SELECT id
+                    FROM broker_transactions
+                    WHERE source_file_id =
+                        :source_file_id
+                )
+                """
+            ),
+            {
+                "source_file_id": int(
+                    replaced_source_id
+                ),
+            },
+        )
+
+        connection.execute(
+            text(
+                """
+                DELETE FROM broker_transactions
+                WHERE source_file_id =
+                    :source_file_id
+                """
+            ),
+            {
+                "source_file_id": int(
+                    replaced_source_id
+                ),
+            },
+        )
+
+
+def _insert_transactions(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    transaction_df: pd.DataFrame,
+) -> None:
     """
     Insert normal bank transactions.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the account.
-        source_file_id: Database ID of the source statement.
+        account_id: Database account ID.
+        source_file_id: Source statement ID.
         transaction_df: Normalized bank transactions.
     """
-    for row in transaction_df.itertuples(index=False):
+    for row in transaction_df.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -175,27 +382,37 @@ def _insert_transactions(connection: Connection,
                 "date": row.date.date(),
                 "description": row.description,
                 "amount": row.amount,
-                "counterparty_iban": _value_or_none(row.counterparty_iban),
-                "counterparty_card_number": _value_or_none(row.counterparty_card_number),
-                "counterparty_reference": _value_or_none(row.counterparty_reference),
+                "counterparty_iban": _value_or_none(
+                    row.counterparty_iban
+                ),
+                "counterparty_card_number": _value_or_none(
+                    row.counterparty_card_number
+                ),
+                "counterparty_reference": _value_or_none(
+                    row.counterparty_reference
+                ),
             },
         )
 
 
-def _insert_snapshots(connection: Connection,
-                      account_id: int,
-                      source_file_id: int,
-                      balance_df: pd.DataFrame,) -> None:
+def _insert_snapshots(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    balance_df: pd.DataFrame,
+) -> None:
     """
     Insert normal account balance snapshots.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the account.
-        source_file_id: Database ID of the source statement.
-        balance_df: Normalized account balance snapshots.
+        account_id: Database account ID.
+        source_file_id: Source statement ID.
+        balance_df: Normalized account snapshots.
     """
-    for row in balance_df.itertuples(index=False):
+    for row in balance_df.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -222,27 +439,43 @@ def _insert_snapshots(connection: Connection,
         )
 
 
-def _insert_broker_transactions(connection: Connection,
-                                account_id: int,
-                                source_file_id: int,
-                                transaction_df: pd.DataFrame,) -> None:
+def _insert_broker_transactions(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    transaction_df: pd.DataFrame,
+) -> None:
     """
-    Insert brokerage transactions and resolve referenced instruments.
+    Insert brokerage transactions and referenced instruments.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the broker account.
-        source_file_id: Database ID of the source statement.
-        transaction_df: Extracted brokerage transactions.
+        account_id: Broker account ID.
+        source_file_id: Source statement ID.
+        transaction_df: Extracted broker transactions.
     """
-    for row in transaction_df.itertuples(index=False):
+    for row in transaction_df.itertuples(
+        index=False
+    ):
         instrument_id = None
 
-        isin = _value_or_none(row.isin)
-        instrument_name = _value_or_none(row.instrument_name)
+        isin = _value_or_none(
+            row.isin
+        )
 
-        if isin is not None and instrument_name is not None:
-            instrument_id = get_or_create_instrument(connection=connection, isin=isin, name=instrument_name)
+        instrument_name = _value_or_none(
+            row.instrument_name
+        )
+
+        if (
+            isin is not None
+            and instrument_name is not None
+        ):
+            instrument_id = get_or_create_instrument(
+                connection=connection,
+                isin=isin,
+                name=instrument_name,
+            )
 
         connection.execute(
             text(
@@ -285,84 +518,135 @@ def _insert_broker_transactions(connection: Connection,
                 "account_id": account_id,
                 "source_file_id": source_file_id,
                 "instrument_id": instrument_id,
-                "booking_date": row.booking_date.date(),
-                "value_date": row.value_date.date() if pd.notna(row.value_date) else None,
-                "transaction_type": row.transaction_type,
-                "transaction_subtype": _value_or_none(row.transaction_subtype),
+                "booking_date": (
+                    row.booking_date.date()
+                ),
+                "value_date": (
+                    row.value_date.date()
+                    if pd.notna(
+                        row.value_date
+                    )
+                    else None
+                ),
+                "transaction_type": (
+                    row.transaction_type
+                ),
+                "transaction_subtype": _value_or_none(
+                    row.transaction_subtype
+                ),
                 "description": row.description,
-                "quantity": _value_or_none(row.quantity),
+                "quantity": _value_or_none(
+                    row.quantity
+                ),
                 "amount": row.amount,
-                "fees": _value_or_none(row.fees),
-                "raw_detail": _value_or_none(row.raw_detail),
+                "fees": _value_or_none(
+                    row.fees
+                ),
+                "raw_detail": _value_or_none(
+                    row.raw_detail
+                ),
                 "parse_status": row.parse_status,
-                "parse_message": _value_or_none(row.parse_message),
+                "parse_message": _value_or_none(
+                    row.parse_message
+                ),
             },
         )
 
 
-def _import_bank_statement(connection: Connection, account_id: int, source_file_id: int, result: pd.DataFrame) -> None:
+def _import_bank_statement(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    result: pd.DataFrame,
+) -> None:
     """
     Extract and insert a normal bank statement.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the account.
-        source_file_id: Database ID of the source statement.
-        result: Configured bank statement extractor.
+        account_id: Database account ID.
+        source_file_id: Source statement ID.
+        result: Bank extractor result.
     """
-
-    if not isinstance(result, tuple):
-        raise TypeError("Bank extractor must return transaction and balance DataFrames.")
+    if not isinstance(
+        result,
+        tuple,
+    ):
+        raise TypeError(
+            "Bank extractor must return transaction "
+            "and balance DataFrames."
+        )
 
     transaction_df, balance_df = result
 
-    transaction_df, balance_df = _normalize_extractor_output(transaction_df, balance_df)
+    (
+        transaction_df,
+        balance_df,
+    ) = _normalize_extractor_output(
+        transaction_df,
+        balance_df,
+    )
 
-    _insert_transactions(connection=connection,
-                         account_id=account_id,
-                         source_file_id=source_file_id,
-                         transaction_df=transaction_df)
+    _insert_transactions(
+        connection=connection,
+        account_id=account_id,
+        source_file_id=source_file_id,
+        transaction_df=transaction_df,
+    )
 
-    _insert_snapshots(connection=connection,
-                      account_id=account_id,
-                      source_file_id=source_file_id,
-                      balance_df=balance_df)
+    _insert_snapshots(
+        connection=connection,
+        account_id=account_id,
+        source_file_id=source_file_id,
+        balance_df=balance_df,
+    )
 
 
-def _import_broker_statement(connection: Connection,
-                             account_id: int,
-                             source_file_id: int,
-                             result: pd.DataFrame) -> None:
+def _import_broker_statement(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    result: pd.DataFrame,
+) -> None:
     """
-    Extract and insert a brokerage statement.
+    Insert a normal brokerage statement.
 
     Args:
         connection: Active database connection.
-        account_id: Database ID of the broker account.
-        source_file_id: Database ID of the source statement.
-        result: Configured brokerage statement extractor.
+        account_id: Broker account ID.
+        source_file_id: Source statement ID.
+        result: Broker transaction DataFrame.
     """
+    if not isinstance(
+        result,
+        pd.DataFrame,
+    ):
+        raise TypeError(
+            "Broker extractor must return "
+            "a transaction DataFrame."
+        )
 
-    if not isinstance(result, pd.DataFrame):
-        raise TypeError("Broker extractor must return a transaction DataFrame.")
+    _insert_broker_transactions(
+        connection=connection,
+        account_id=account_id,
+        source_file_id=source_file_id,
+        transaction_df=result,
+    )
 
-    _insert_broker_transactions(connection=connection,
-                                account_id=account_id,
-                                source_file_id=source_file_id,
-                                transaction_df=result)
 
-
-def _insert_quarterly_statement(connection: Connection,
-                                account_id: int,
-                                source_file_id: int,
-                                result: QuarterlyStatementResult,) -> None:
+def _insert_quarterly_statement(
+    connection: Connection,
+    account_id: int,
+    source_file_id: int,
+    result: QuarterlyStatementResult,
+) -> None:
     """
     Insert one quarterly broker statement.
 
     Args:
         connection: Active database connection.
         account_id: Broker account ID.
-        source_file_id: Imported source file ID.
+        source_file_id: Source statement ID.
         result: Extracted quarterly statement.
     """
     snapshot = result.snapshot
@@ -394,20 +678,34 @@ def _insert_quarterly_statement(connection: Connection,
                 source
             )
             DO UPDATE SET
-                source_file_id = excluded.source_file_id,
-                securities_value = excluded.securities_value,
-                cash_value = excluded.cash_value,
-                total_value = excluded.total_value
+                source_file_id =
+                    excluded.source_file_id,
+                securities_value =
+                    excluded.securities_value,
+                cash_value =
+                    excluded.cash_value,
+                total_value =
+                    excluded.total_value
             """
         ),
         {
             "account_id": account_id,
             "source_file_id": source_file_id,
-            "date": snapshot["date"].isoformat(),
-            "securities_value": snapshot["securities_value"],
-            "cash_value": snapshot["cash_value"],
-            "total_value": snapshot["total_value"],
-            "source": snapshot["source"],
+            "date": snapshot[
+                "date"
+            ].isoformat(),
+            "securities_value": snapshot[
+                "securities_value"
+            ],
+            "cash_value": snapshot[
+                "cash_value"
+            ],
+            "total_value": snapshot[
+                "total_value"
+            ],
+            "source": snapshot[
+                "source"
+            ],
         },
     )
 
@@ -423,12 +721,15 @@ def _insert_quarterly_statement(connection: Connection,
         ),
         {
             "account_id": account_id,
-            "date": snapshot["date"].isoformat(),
-            "source": snapshot["source"],
+            "date": snapshot[
+                "date"
+            ].isoformat(),
+            "source": snapshot[
+                "source"
+            ],
         },
     ).scalar_one()
 
-    # A re-imported/revised statement replaces its detail rows.
     for table in (
         "broker_snapshot_positions",
         "broker_snapshot_fees",
@@ -441,7 +742,8 @@ def _insert_quarterly_statement(connection: Connection,
             text(
                 f"""
                 DELETE FROM {table}
-                WHERE broker_snapshot_id = :snapshot_id
+                WHERE broker_snapshot_id =
+                    :snapshot_id
                 """
             ),
             {
@@ -449,7 +751,9 @@ def _insert_quarterly_statement(connection: Connection,
             },
         )
 
-    for row in result.positions.itertuples(index=False):
+    for row in result.positions.itertuples(
+        index=False
+    ):
         instrument_id = get_or_create_instrument(
             connection=connection,
             isin=row.isin,
@@ -481,13 +785,17 @@ def _insert_quarterly_statement(connection: Connection,
                 "broker_snapshot_id": snapshot_id,
                 "instrument_id": instrument_id,
                 "quantity": row.quantity,
-                "statement_price": row.statement_price,
+                "statement_price": (
+                    row.statement_price
+                ),
                 "market_value": row.market_value,
                 "currency": row.currency,
             },
         )
 
-    for row in result.fees.itertuples(index=False):
+    for row in result.fees.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -516,7 +824,9 @@ def _insert_quarterly_statement(connection: Connection,
             },
         )
 
-    for row in result.income.itertuples(index=False):
+    for row in result.income.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -545,7 +855,9 @@ def _insert_quarterly_statement(connection: Connection,
             },
         )
 
-    for row in result.cashflows.itertuples(index=False):
+    for row in result.cashflows.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -574,7 +886,9 @@ def _insert_quarterly_statement(connection: Connection,
             },
         )
 
-    for row in result.trades.itertuples(index=False):
+    for row in result.trades.itertuples(
+        index=False
+    ):
         instrument_id = get_or_create_instrument(
             connection=connection,
             isin=row.isin,
@@ -615,14 +929,26 @@ def _insert_quarterly_statement(connection: Connection,
             {
                 "broker_snapshot_id": snapshot_id,
                 "trade_at": row.trade_at.isoformat(),
-                "transaction_type": row.transaction_type,
-                "execution_venue": row.execution_venue,
+                "transaction_type": (
+                    row.transaction_type
+                ),
+                "execution_venue": (
+                    row.execution_venue
+                ),
                 "instrument_id": instrument_id,
                 "quantity": row.quantity,
-                "unit_price": _value_or_none(row.unit_price),
-                "fx_rate": _value_or_none(row.fx_rate),
-                "total_amount": _value_or_none(row.total_amount),
-                "fee": _value_or_none(row.fee),
+                "unit_price": _value_or_none(
+                    row.unit_price
+                ),
+                "fx_rate": _value_or_none(
+                    row.fx_rate
+                ),
+                "total_amount": _value_or_none(
+                    row.total_amount
+                ),
+                "fee": _value_or_none(
+                    row.fee
+                ),
                 "currency": row.currency,
             },
         )
@@ -635,7 +961,9 @@ def _insert_quarterly_statement(connection: Connection,
             transaction_df=result.transactions,
         )
 
-    for row in result.performance.itertuples(index=False):
+    for row in result.performance.itertuples(
+        index=False
+    ):
         connection.execute(
             text(
                 """
@@ -668,11 +996,17 @@ def _insert_quarterly_statement(connection: Connection,
                 "period_label": row.period_label,
                 "valuation_date": (
                     row.valuation_date.isoformat()
-                    if pd.notna(row.valuation_date)
+                    if pd.notna(
+                        row.valuation_date
+                    )
                     else None
                 ),
-                "market_value": _value_or_none(row.market_value),
-                "net_flow": _value_or_none(row.net_flow),
+                "market_value": _value_or_none(
+                    row.market_value
+                ),
+                "net_flow": _value_or_none(
+                    row.net_flow
+                ),
                 "portfolio_return_period": _value_or_none(
                     row.portfolio_return_period
                 ),
@@ -688,28 +1022,38 @@ def _insert_quarterly_statement(connection: Connection,
             },
         )
 
-def import_file(path: str | Path, account_id: int, account_type: str, extractor_name: str) -> bool:
+
+def import_file(
+    path: str | Path,
+    account_id: int,
+    account_type: str,
+    extractor_name: str,
+) -> bool:
     """
     Import one account statement.
 
     Args:
-        path: Path to the statement PDF.
-        account_id: Database ID of the account.
-        account_type: Configured account type.
-        extractor_name: Name of the extractor used for the statement.
+        path: Statement PDF.
+        account_id: Account ID.
+        account_type: Account type.
+        extractor_name: Configured extractor.
 
     Returns:
-        True if the file was imported, False if it was already known.
-
-    Raises:
-        ValueError: If the configured extractor does not exist.
+        True if newly imported.
     """
-    path = Path(path)
+    path = Path(
+        path
+    )
 
     if extractor_name not in EXTRACTORS:
-        raise ValueError(f"Unknown extractor: {extractor_name}")
+        raise ValueError(
+            f"Unknown extractor: "
+            f"{extractor_name}"
+        )
 
-    source_hash = file_hash(path)
+    source_hash = file_hash(
+        path
+    )
 
     with engine.begin() as connection:
         existing_file = connection.execute(
@@ -720,37 +1064,69 @@ def import_file(path: str | Path, account_id: int, account_type: str, extractor_
                 WHERE sha256 = :sha256
                 """
             ),
-            {"sha256": source_hash},
+            {
+                "sha256": source_hash,
+            },
         ).scalar_one_or_none()
 
         if existing_file is not None:
             return False
 
-        source_file_id = _insert_source_file(connection=connection,
-                                             account_id=account_id,
-                                             path=path,
-                                             source_hash=source_hash)
+        source_file_id = _insert_source_file(
+            connection=connection,
+            account_id=account_id,
+            path=path,
+            source_hash=source_hash,
+        )
 
-        extractor = EXTRACTORS[extractor_name]
-        results = extractor(path)
+        extractor = EXTRACTORS[
+            extractor_name
+        ]
 
-        if isinstance(results, QuarterlyStatementResult):
-            _insert_quarterly_statement(connection=connection,
-                                        account_id=account_id,
-                                        source_file_id=source_file_id,
-                                        result=results)
+        results = extractor(
+            path
+        )
+
+        if isinstance(
+            results,
+            QuarterlyStatementResult,
+        ):
+            _insert_quarterly_statement(
+                connection=connection,
+                account_id=account_id,
+                source_file_id=source_file_id,
+                result=results,
+            )
+
             return True
 
         if account_type == "broker":
-            _import_broker_statement(connection=connection,
-                                     account_id=account_id,
-                                     source_file_id=source_file_id,
-                                     result=results)
+            if isinstance(
+                results,
+                pd.DataFrame,
+            ):
+                _supersede_previous_broker_statement(
+                    connection=connection,
+                    account_id=account_id,
+                    source_file_id=source_file_id,
+                    path=path,
+                    transaction_df=results,
+                )
+
+            _import_broker_statement(
+                connection=connection,
+                account_id=account_id,
+                source_file_id=source_file_id,
+                result=results,
+            )
+
         else:
-            _import_bank_statement(connection=connection,
-                                   account_id=account_id,
-                                   source_file_id=source_file_id,
-                                   result=results)
+            _import_bank_statement(
+                connection=connection,
+                account_id=account_id,
+                source_file_id=source_file_id,
+                result=results,
+            )
 
     return True
 
@@ -762,22 +1138,20 @@ def safe_import_file(
     extractor_name: str,
 ) -> bool:
     """
-    Import one statement without allowing a file-specific failure to stop a scan.
-
-    Errors from hashing, extraction, parsing, normalization, instrument handling,
-    or database inserts are persisted in the import-error queue. The failed
-    statement transaction is rolled back by import_file().
+    Import one statement without stopping a folder scan.
 
     Args:
-        path: Path to the statement PDF.
-        account_id: Database ID of the account.
-        account_type: Configured account type.
-        extractor_name: Name of the extractor used for the statement.
+        path: Statement PDF.
+        account_id: Account ID.
+        account_type: Account type.
+        extractor_name: Extractor name.
 
     Returns:
-        True if the file was newly imported, otherwise False.
+        True if imported.
     """
-    path = Path(path)
+    path = Path(
+        path
+    )
 
     try:
         imported = import_file(
@@ -786,9 +1160,13 @@ def safe_import_file(
             account_type=account_type,
             extractor_name=extractor_name,
         )
+
     except Exception as exc:
         try:
-            source_hash = file_hash(path)
+            source_hash = file_hash(
+                path
+            )
+
         except Exception:
             source_hash = None
 
@@ -796,27 +1174,32 @@ def safe_import_file(
             record_import_error(
                 account_id=account_id,
                 filename=path.name,
-                file_path=str(path.resolve()),
+                file_path=str(
+                    path.resolve()
+                ),
                 source_hash=source_hash,
                 extractor_name=extractor_name,
                 error=exc,
             )
+
         except Exception:
-            # Error logging itself must never stop the remaining statement scan.
             pass
 
         return False
 
     resolve_import_error(
         account_id=account_id,
-        file_path=str(path.resolve()),
+        file_path=str(
+            path.resolve()
+        ),
     )
 
     return imported
 
+
 def scan_new_files() -> int:
     """
-    Scan configured account folders and import new files.
+    Scan configured folders and import new files.
 
     Returns:
         Number of newly imported files.
@@ -841,40 +1224,61 @@ def scan_new_files() -> int:
         ).mappings().all()
 
     for account in accounts:
-        if account["extractor"] == "manual":
+        if account[
+            "extractor"
+        ] == "manual":
             continue
 
-        raw_folder = account.get("raw_folder")
+        raw_folder = account.get(
+            "raw_folder"
+        )
 
         if raw_folder:
             imported_files += _scan_folder(
                 folder=raw_folder,
                 account_id=account["id"],
-                account_type=account["account_type"],
-                extractor_name=account["extractor"],
+                account_type=account[
+                    "account_type"
+                ],
+                extractor_name=account[
+                    "extractor"
+                ],
             )
 
-        quarterly_folder = account.get("quarterly_folder")
+        quarterly_folder = account.get(
+            "quarterly_folder"
+        )
 
         if quarterly_folder:
-            quarterly_extractor = account.get("quarterly_extractor")
+            quarterly_extractor = account.get(
+                "quarterly_extractor"
+            )
 
             if not quarterly_extractor:
                 raise ValueError(
-                    f"Account {account['id']} defines quarterly_folder "
-                    "but no quarterly_extractor."
+                    f"Account {account['id']} "
+                    f"defines quarterly_folder but "
+                    f"no quarterly_extractor."
                 )
 
             imported_files += _scan_folder(
                 folder=quarterly_folder,
                 account_id=account["id"],
-                account_type=account["account_type"],
+                account_type=account[
+                    "account_type"
+                ],
                 extractor_name=quarterly_extractor,
             )
 
     return imported_files
 
-def _scan_folder(folder: str | Path, account_id: int, account_type: str, extractor_name: str) -> int:
+
+def _scan_folder(
+    folder: str | Path,
+    account_id: int,
+    account_type: str,
+    extractor_name: str,
+) -> int:
     """
     Scan one configured folder and import new PDF files.
 
@@ -887,14 +1291,23 @@ def _scan_folder(folder: str | Path, account_id: int, account_type: str, extract
     Returns:
         Number of newly imported files.
     """
-    folder_path = resolve_project_path(folder)
+    folder_path = resolve_project_path(
+        folder
+    )
 
     if not folder_path.exists():
         return 0
 
+    pdf_files = sorted(
+        path
+        for path in folder_path.iterdir()
+        if path.is_file()
+        and path.suffix.lower() == ".pdf"
+    )
+
     imported_files = 0
 
-    for path in sorted(folder_path.glob("*.pdf")):
+    for path in pdf_files:
         imported = safe_import_file(
             path=path,
             account_id=account_id,
