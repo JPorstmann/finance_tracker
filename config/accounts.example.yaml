@@ -1,0 +1,65 @@
+# Copy this file to config/accounts.yaml and adapt it to your own accounts.
+#
+# Stable keys such as "example_bank" and "main_checking" are internal IDs.
+# They should not be renamed after importing data.
+#
+# Paths may be relative to the project root when the importer resolves them
+# through finance_tracker.paths.resolve_project_path.
+
+institutions:
+  example_bank:
+    name: Example Bank
+    bic: EXAMPLEBICXXX
+
+  example_broker:
+    name: Example Broker
+    bic: null
+
+accounts:
+  main_checking:
+    institution: example_bank
+    name: Main Checking Account
+    account_type: checking
+    currency: EUR
+    raw_folder: data/raw/main_checking
+    iban: DE00123456780000123456
+    card_number: null
+    extractor: sparkasse
+    quarterly_folder: null
+    quarterly_extractor: null
+
+  credit_card:
+    institution: example_bank
+    name: Example Credit Card
+    account_type: credit_card
+    currency: EUR
+    raw_folder: data/raw/credit_card
+    iban: null
+    card_number: "1234"
+    extractor: dkb_credit_card
+    quarterly_folder: null
+    quarterly_extractor: null
+
+  investment_account:
+    institution: example_broker
+    name: Investment Account
+    account_type: broker
+    currency: EUR
+    raw_folder: data/raw/investment_account
+    iban: null
+    card_number: null
+    extractor: scalable
+    quarterly_folder: data/raw/investment_account_quarterly
+    quarterly_extractor: scalable_quarterly
+
+  savings_account:
+    institution: example_broker
+    name: Savings Account
+    account_type: savings
+    currency: EUR
+    raw_folder: data/raw/savings_account
+    iban: null
+    card_number: null
+    extractor: scalable_tagesgeld
+    quarterly_folder: null
+    quarterly_extractor: null
