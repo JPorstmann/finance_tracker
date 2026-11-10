@@ -23,99 +23,6 @@ BASE_FORECAST_RATE = 0.07
 DEFAULT_INFLATION_RATE = 0.02
 DEFAULT_SAVINGS_LOOKBACK_MONTHS = 12
 
-
-def ensure_forecast_tables() -> None:
-    """Create forecast snapshot tables if they do not yet exist."""
-    with engine.begin() as connection:
-        connection.execute(
-            text(
-                """
-                CREATE TABLE IF NOT EXISTS broker_forecast_snapshots (
-                    id INTEGER PRIMARY KEY,
-                    forecast_date DATE NOT NULL,
-                    horizon_years INTEGER NOT NULL,
-                    inflation_rate REAL NOT NULL,
-                    savings_lookback_months INTEGER NOT NULL,
-                    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-                )
-                """
-            )
-        )
-
-        connection.execute(
-            text(
-                """
-                CREATE TABLE IF NOT EXISTS broker_forecast_snapshot_accounts (
-                    id INTEGER PRIMARY KEY,
-                    snapshot_id INTEGER NOT NULL,
-                    account_id INTEGER NOT NULL,
-                    account_key TEXT NOT NULL,
-                    account_name TEXT NOT NULL,
-                    valuation_date DATE NOT NULL,
-                    current_value REAL NOT NULL,
-                    average_monthly_savings REAL NOT NULL,
-                    savings_months INTEGER NOT NULL,
-
-                    FOREIGN KEY(snapshot_id)
-                        REFERENCES broker_forecast_snapshots(id)
-                        ON DELETE CASCADE,
-
-                    FOREIGN KEY(account_id)
-                        REFERENCES accounts(id)
-                )
-                """
-            )
-        )
-
-        connection.execute(
-            text(
-                """
-                CREATE TABLE IF NOT EXISTS broker_forecast_snapshot_points (
-                    id INTEGER PRIMARY KEY,
-                    snapshot_account_id INTEGER NOT NULL,
-                    scenario_rate REAL NOT NULL,
-                    month_index INTEGER NOT NULL,
-                    forecast_date DATE NOT NULL,
-                    projected_value REAL NOT NULL,
-
-                    FOREIGN KEY(snapshot_account_id)
-                        REFERENCES broker_forecast_snapshot_accounts(id)
-                        ON DELETE CASCADE,
-
-                    UNIQUE(
-                        snapshot_account_id,
-                        scenario_rate,
-                        month_index
-                    )
-                )
-                """
-            )
-        )
-
-        connection.execute(
-            text(
-                """
-                CREATE INDEX IF NOT EXISTS
-                    ix_broker_forecast_snapshot_accounts_snapshot
-                ON broker_forecast_snapshot_accounts(snapshot_id)
-                """
-            )
-        )
-
-        connection.execute(
-            text(
-                """
-                CREATE INDEX IF NOT EXISTS
-                    ix_broker_forecast_points_account_date
-                ON broker_forecast_snapshot_points(
-                    snapshot_account_id,
-                    forecast_date
-                )
-                """
-            )
-        )
-
-
 def _to_date(value: str | date) -> date:
     """Convert a database date to a date object."""
     if isinstance(value, date):
@@ -659,7 +566,6 @@ def save_forecast_snapshot(
     Returns:
         Created snapshot ID.
     """
-    ensure_forecast_tables()
 
     if account_summary.empty:
         raise ValueError(
@@ -922,7 +828,6 @@ def load_forecast_snapshot_summary(
     Returns:
         Snapshot summary.
     """
-    ensure_forecast_tables()
 
     if current_account_summary.empty:
         current_total = None

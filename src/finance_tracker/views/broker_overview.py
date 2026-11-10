@@ -23,7 +23,6 @@ from finance_tracker.broker_forecast import (
     build_account_history,
     build_forecast_summary,
     build_live_forecast,
-    ensure_forecast_tables,
     load_forecast_snapshot_summary,
     save_forecast_snapshot,
 )
@@ -1019,7 +1018,6 @@ def _render_forecast_section(
     decimal_comma: bool,
 ) -> None:
     """Render live forecast controls, chart, table and snapshots."""
-    ensure_forecast_tables()
 
     st.subheader(
         "Broker Portfolio History & Forecast"

@@ -5,14 +5,28 @@ build/
 dist/
 wheels/
 *.egg-info
+.idea/
+
 
 # Virtual environments
-.venv
+.venv/
 
-# data files
+# Local data
 data/
+*.db
+*.sqlite
+*.sqlite3
+# Real account configuration
 config/accounts.yaml
+# Statements / imports
+*.pdf
 
 # streamlit secrects
 .streamlit/secrets.toml
 .env
+
+# Local release-analysis artifacts
+schema_v1.sql
+schema_v1_structure.txt
+compare_schema.py
+migration_archive/
