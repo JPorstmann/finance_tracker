@@ -6,9 +6,13 @@ services:
 
     restart: unless-stopped
 
+    environment:
+      FINANCE_DB_URL: ${FINANCE_DOCKER_DB_URL:-sqlite:////app/data/finance.db}
+
     volumes:
       # Keep PDFs and SQLite database directly accessible from Windows.
       - ./data:/app/data
+      - ./config/accounts.yaml:/app/config/accounts.yaml:ro
 
     expose:
       - "8501"

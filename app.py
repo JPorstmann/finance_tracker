@@ -5,7 +5,7 @@ from datetime import date
 
 from finance_tracker.app_styling import apply_app_style, render_sidebar_controls
 from finance_tracker.config import sync_accounts
-from finance_tracker.db import engine, init_db
+from finance_tracker.db import engine
 from finance_tracker.formatter import format_number
 from finance_tracker.importer import scan_new_files
 from finance_tracker.import_errors import count_open_import_errors
@@ -44,7 +44,6 @@ BROKER_ACCOUNT_TYPES = {"broker"}
 
 def initialize_app() -> None:
     """Initialize the database, account configuration, filters, and source files."""
-    init_db()
     sync_accounts()
     initialize_filters()
 
