@@ -82,18 +82,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-# def main() -> None:
-#     """Parse command-line arguments and run the extraction test."""
-#     # parser = argparse.ArgumentParser()
-#     # parser.add_argument("pdf", type=Path, help="Path to the Baader transfer PDF.")
-#     # args = parser.parse_args()
-#     sample_file = Path("C:\\Users\\jpors\\Downloads\\20251212 Transfer in - Transfer out Baader Bank.pdf")
-#     print(sample_file)
-#     run_extraction_test(sample_file, None)
-#
-#
-# if __name__ == "__main__":
-#     main()

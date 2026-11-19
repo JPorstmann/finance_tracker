@@ -31,3 +31,21 @@ schema_v1.sql
 schema_v1_structure.txt
 compare_schema.py
 migration_archive/
+
+# Additional local financial exports
+*.csv
+*.xlsx
+*.xls
+
+# Environment variants
+.env.*
+!.env.example
+
+# Private credentials
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs
+*.log

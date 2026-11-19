@@ -1,0 +1,48 @@
+# Version control and local development
+.git/
+.venv/
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Financial records and local databases
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.pdf
+*.csv
+*.xlsx
+*.xls
+
+# Secrets and private configuration
+.env
+.env.*
+!.env.example
+**/secrets.toml
+config/accounts.yaml
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Test and release artifacts
+coverage.xml
+.coverage*
+htmlcov/
+logs/
+*.log
+migration_archive/
+schema_v1.sql
+schema_v1_structure.txt
+compare_schema.py
+
+# Not required to run the application
+tests/
