@@ -17,6 +17,7 @@ SUPPORTED_EXTRACTORS = {
     "scalable_quarterly",
     "deka_quarterly",
     "scalable_tagesgeld",
+    "manual",
 }
 
 SUPPORTED_QUARTERLY_EXTRACTORS = {
@@ -40,6 +41,7 @@ ACCOUNT_FIELDS = {
     "extractor",
     "quarterly_folder",
     "quarterly_extractor",
+    "transfer_match_text",
 }
 
 REQUIRED_INSTITUTION_FIELDS = {
@@ -370,6 +372,10 @@ def _validate_accounts(
             "extractor": extractor,
             "quarterly_folder": quarterly_folder,
             "quarterly_extractor": quarterly_extractor,
+            "transfer_match_text": _validate_optional_string(
+                account.get("transfer_match_text"),
+                f"{label}.transfer_match_text",
+            ),
         }
 
     return normalized

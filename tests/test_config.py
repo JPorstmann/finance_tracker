@@ -103,3 +103,30 @@ def test_example_yaml_is_valid() -> None:
 
     assert config["institutions"]
     assert config["accounts"]
+
+def test_manual_broker_transfer_match_text_is_preserved():
+    from finance_tracker.config import validate_accounts_config
+
+    config = {
+        "institutions": {
+            "example": {"name": "Example Bank"}
+        },
+        "accounts": {
+            "retirement_account": {
+                "institution": "example",
+                "name": "Retirement Account",
+                "account_type": "broker",
+                "currency": "EUR",
+                "raw_folder": "data/raw/retirement",
+                "extractor": "scalable",
+                "transfer_match_text": "Retirement contribution",
+            }
+        },
+    }
+
+    result = validate_accounts_config(config)
+
+    assert (
+        result["accounts"]["retirement_account"]["transfer_match_text"]
+        == "Retirement contribution"
+    )

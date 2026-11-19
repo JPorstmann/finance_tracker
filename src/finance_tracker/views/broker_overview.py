@@ -623,8 +623,9 @@ def _create_history_forecast_figure(
     forecast_points: pd.DataFrame,
     forecast_date: date,
     decimal_comma: bool,
+    show_forecast_start: bool = True,
 ) -> go.Figure:
-    """Create stacked historical account values plus aggregate forecast."""
+    """Create stacked historical account values plus optional forecast."""
     figure = go.Figure()
 
     if not history.empty:
@@ -733,26 +734,27 @@ def _create_history_forecast_figure(
                 )
             )
 
-    figure.add_vline(
-        x=pd.Timestamp(
-            forecast_date
-        ).timestamp()
-        * 1000,
-        line_dash="dash",
-        line_width=1,
-    )
+    if show_forecast_start:
+        figure.add_vline(
+            x=pd.Timestamp(
+                forecast_date
+            ).timestamp()
+            * 1000,
+            line_dash="dash",
+            line_width=1,
+        )
 
-    figure.add_annotation(
-        x=pd.Timestamp(
-            forecast_date
-        ),
-        y=1.0,
-        xref="x",
-        yref="paper",
-        text="Forecast start",
-        showarrow=False,
-        yshift=10,
-    )
+        figure.add_annotation(
+            x=pd.Timestamp(
+                forecast_date
+            ),
+            y=1.0,
+            xref="x",
+            yref="paper",
+            text="Forecast start",
+            showarrow=False,
+            yshift=10,
+        )
 
     figure.update_layout(
         height=470,
@@ -1034,6 +1036,11 @@ def _render_forecast_section(
         horizon_years = st.select_slider(
             "Prediction horizon",
             options=[
+                0,
+                1,
+                2,
+                3,
+                4,
                 5,
                 10,
                 15,
@@ -1042,9 +1049,31 @@ def _render_forecast_section(
             ],
             value=5,
             format_func=lambda value: (
-                f"{value} years"
+                "Current" if value == 0 else f"{value} years"
             ),
         )
+
+    if horizon_years == 0:
+        history = build_account_history(
+            broker_accounts=broker_accounts,
+            start_date=history_start_date,
+            end_date=requested_end_date,
+        )
+
+        if history.empty:
+            st.info("No historical portfolio values are available.")
+            return
+
+        figure = _create_history_forecast_figure(
+            history=history,
+            forecast_points=pd.DataFrame(),
+            forecast_date=requested_end_date,
+            decimal_comma=decimal_comma,
+            show_forecast_start=False,
+        )
+        st.plotly_chart(figure, width="stretch")
+        st.caption("Historical portfolio values only; no forecast is shown.")
+        return
 
     (
         account_summary,
