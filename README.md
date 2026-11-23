@@ -1,10 +1,13 @@
 # Finance Tracker
 
-**A private, self-hosted dashboard for your bank accounts and investment portfolio.**
+**A private, self-hosted dashboard for bank accounts and investments.**
 
-Import supported PDF statements, follow account balances and portfolio performance, and explore long-term investment scenarios — without uploading your financial documents to a hosted finance service.
+Explore account balances, investment performance, allocations, and long-term portfolio scenarios. Import supported PDF statements and keep your financial records on your own computer.
 
-Built with **Python · Streamlit · SQLite · Plotly**. Runs locally on your computer or with Docker Compose.
+**Python · Streamlit · SQLite · Plotly · Docker**
+
+## Preview
+
 #### Sample overview of all available accounts
 ![Finance Tracker overview with synthetic accounts](docs/images/overview.png)
 
@@ -33,65 +36,68 @@ Built with **Python · Streamlit · SQLite · Plotly**. Runs locally on your com
 
 **Important:** PDF extraction is format-specific. Support for one provider's statement does not guarantee support for every version of its PDF.
 
-## Quick start
+## Try the demo — no financial statements required
 
-**Requirements:** Git, [uv](https://docs.astral.sh/uv/) and **Python 3.14** (installed automatically by uv if configured to do so). For the container option, Docker with Compose is required.
+The demo runs the **real application** with five fictional accounts, transaction history, and synthetic investment prices. It generates an isolated database under `data/demo_runtime/` and **does not use your personal accounts or database**.
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.14 (uv can install a suitable Python version).
+
+**Linux / macOS (terminal):**
 
 ```bash
-git clone https://github.com/JPorstmann/finance_tracker.git
+uv sync --frozen
+uv run python scripts/run_demo.py
+```
+
+**Windows (PowerShell or terminal):**
+
+```powershell
+uv sync --frozen
+uv run python scripts/run_demo.py
+```
+
+`run_demo.py` is a **cross-platform Python launcher**, not a PowerShell script. The command is identical on Linux and Windows.
+
+Open **http://localhost:8502**. Stop with Ctrl+C. Run with `--rebuild` to regenerate the fictional dataset, or `--port 8503` if port 8502 is in use.
+
+[Demo setup and safety details](docs/DEMO.md)
+
+## Install with your own data
+
+Prerequisites: Git, [uv](https://docs.astral.sh/uv/), and Python 3.14. For containers, Docker Compose is required.
+
+**Linux / macOS:**
+
+```bash
+git clone <YOUR-REPOSITORY-URL>
 cd finance_tracker
 uv sync --frozen
-```
-
-Configure accounts using the **fictional example**:
-
-```bash
 cp config/accounts.example.yaml config/accounts.yaml
-```
-
-On Windows PowerShell, use `Copy-Item config/accounts.example.yaml config/accounts.yaml` instead. Edit `config/accounts.yaml` to match your institutions, extractors and statement folders. Keep stable account keys unchanged once data is imported.
-
-Initialize the database and start the app:
-
-```bash
+# Edit config/accounts.yaml with your accounts and statement folders.
 uv run alembic upgrade head
 uv run streamlit run app.py
 ```
 
-Open the address Streamlit prints in your terminal (typically `http://localhost:8501`). Place supported PDF statements in the `raw_folder` configured for each account, then run the application's import action.
+**Windows (PowerShell):**
 
-### Docker
-
-After creating `config/accounts.yaml` as above:
-
-```bash
-docker compose up -d --build
+```powershell
+git clone <YOUR-REPOSITORY-URL>
+cd finance_tracker
+uv sync --frozen
+Copy-Item config/accounts.example.yaml config/accounts.yaml
+# Edit config/accounts.yaml with your accounts and statement folders.
+uv run alembic upgrade head
+uv run streamlit run app.py
 ```
 
-With the included Caddy configuration, open **http://finance.localhost**. Port **80** on the host must be free. Docker starts Alembic before Streamlit; the SQLite file and statements remain under the mounted `data/` directory. To check startup, run `docker compose logs -f finance`.
+Streamlit normally opens at **http://localhost:8501**. Put statements in each account's configured `raw_folder` and use the import controls in the app.
 
-Avoid opening the same SQLite database from local Streamlit and the Docker app at the same time.
+**Docker:** After creating `config/accounts.yaml`, run `docker compose up -d --build` and visit **http://finance.localhost**. The default standalone Caddy service requires host port 80 to be free. Docker applies Alembic migrations before starting Streamlit.
 
 ## Your data and privacy
 
-- Financial documents, imported transactions and the default SQLite database (`data/finance.db`) are stored locally.
-- `config/accounts.yaml`, `.env` and `data/` are private and should never be committed or included in screenshots.
-- **Market-data features may contact external providers** to retrieve security prices or metadata. Local storage does not mean the app never uses the network.
-- Keep regular backups of `data/` and your private configuration; this is **not** a tax, trading or brokerage service.
+Financial records and the SQLite database are local. **Market-data lookups can contact external services** to resolve prices and security metadata. Never commit `data/`, private `config/accounts.yaml`, or `.env`. Back up your private data separately from Git.
 
-See [Privacy & security](docs/PRIVACY.md) for limitations and handling recommendations.
+[Privacy and security](docs/PRIVACY.md) · [Technical reference](docs/TECHNICAL_REFERENCE.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
-## Documentation
-
-- [Technical reference](docs/TECHNICAL_REFERENCE.md) — imports, accounting calculations, forecasts, limitations and troubleshooting
-- [Screenshot guidelines](docs/SCREENSHOTS.md) — preparing safe examples for the public README
-- [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
-
-## Development
-
-```bash
-uv sync --frozen
-uv run pytest tests -q
-```
-
-Finance Tracker is being prepared for **v1.0.0**. Supported features and outputs depend on the completeness of imported statements, snapshots and price data. Forecast scenarios are illustrations, not investment predictions.
+Forecasts are illustrative scenarios, not investment advice. Finance Tracker is not a brokerage, bank, or tax service.
