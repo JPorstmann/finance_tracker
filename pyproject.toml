@@ -1,7 +1,7 @@
 [project]
 name = "finance-tracker"
 version = "0.1.0"
-description = "Add your description here"
+description = "Private, self-hosted dashboard for bank statements, investment tracking, and portfolio forecasts"
 readme = "README.md"
 authors = [
     { name = "JPorstmann"}
