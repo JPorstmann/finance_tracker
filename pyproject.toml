@@ -1,6 +1,6 @@
 [project]
 name = "finance-tracker"
-version = "0.1.0"
+version = "1.0.0"
 description = "Private, self-hosted dashboard for bank statements, investment tracking, and portfolio forecasts"
 readme = "README.md"
 authors = [
