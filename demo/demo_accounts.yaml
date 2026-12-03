@@ -1,0 +1,64 @@
+# FICTIONAL example data. Never paste private identifiers into this file.
+institutions:
+  sample_bank:
+    name: Sample Community Bank
+    bic: null
+  sample_broker:
+    name: Sample Investment Broker
+    bic: null
+accounts:
+  demo_checking:
+    institution: sample_bank
+    name: Everyday Checking
+    account_type: checking
+    currency: EUR
+    raw_folder: data/demo_raw/checking
+    iban: null
+    card_number: null
+    extractor: sparkasse
+    quarterly_folder: null
+    quarterly_extractor: null
+  demo_savings:
+    institution: sample_bank
+    name: Emergency Savings
+    account_type: savings
+    currency: EUR
+    raw_folder: data/demo_raw/savings
+    iban: null
+    card_number: null
+    extractor: sparkasse
+    quarterly_folder: null
+    quarterly_extractor: null
+  demo_credit:
+    institution: sample_bank
+    name: Everyday Credit Card
+    account_type: credit_card
+    currency: EUR
+    raw_folder: data/demo_raw/card
+    iban: null
+    card_number: "0000"
+    extractor: dkb_credit_card
+    quarterly_folder: null
+    quarterly_extractor: null
+  demo_investments:
+    institution: sample_broker
+    name: Long-Term Investments
+    account_type: broker
+    currency: EUR
+    raw_folder: data/demo_raw/investments
+    iban: null
+    card_number: null
+    extractor: scalable
+    quarterly_folder: null
+    quarterly_extractor: null
+  demo_retirement:
+    institution: sample_broker
+    name: Retirement Portfolio
+    account_type: broker
+    currency: EUR
+    raw_folder: data/demo_raw/retirement
+    iban: null
+    card_number: null
+    extractor: scalable
+    quarterly_folder: null
+    quarterly_extractor: null
