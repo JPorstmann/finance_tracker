@@ -6,6 +6,7 @@ readme = "README.md"
 authors = [
     { name = "JPorstmann"}
 ]
+licence= "MIT"
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic>=1.20.0",
@@ -20,6 +21,11 @@ dependencies = [
     "streamlit>=1.65.0",
     "yfinance>=1.7.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/JPorstmann/finance_tracker"
+Repository = "https://github.com/JPorstmann/finance_tracker"
+Issues = "https://github.com/JPorstmann/finance_tracker/issues"
 
 [project.scripts]
 finance-tracker = "finance_tracker:main"

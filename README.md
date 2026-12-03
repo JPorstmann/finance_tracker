@@ -69,7 +69,7 @@ Prerequisites: Git, [uv](https://docs.astral.sh/uv/), and Python 3.14. For conta
 **Linux / macOS:**
 
 ```bash
-git clone <YOUR-REPOSITORY-URL>
+git clone https://github.com/JPorstmann/finance_tracker.git
 cd finance_tracker
 uv sync --frozen
 cp config/accounts.example.yaml config/accounts.yaml
